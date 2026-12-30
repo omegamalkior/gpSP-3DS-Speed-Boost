@@ -1380,7 +1380,7 @@ bool retro_load_game(const struct retro_game_info* info)
 
    if (!bios_loaded) {
      /* Load the built-in BIOS */
-     memcpy(bios_rom, open_gba_bios_rom, sizeof(bios_rom));
+     memcpy(bios_rom, open_gba_bios_rom, sizeof(open_gba_bios_rom));
    }
 
    memset(gamepak_backup, 0xff, sizeof(gamepak_backup));
@@ -1393,7 +1393,7 @@ bool retro_load_game(const struct retro_game_info* info)
    if (selected_bios != builtin_bios && gamepak_header_nonstandard)
    {
       show_warning_message("Non-standard ROM header detected, using built-in BIOS", 2500);
-      memcpy(bios_rom, open_gba_bios_rom, sizeof(bios_rom));
+      memcpy(bios_rom, open_gba_bios_rom, sizeof(open_gba_bios_rom));
    }
 
    extern bool require_m1_hle_bios;
@@ -1401,7 +1401,7 @@ bool retro_load_game(const struct retro_game_info* info)
    if (selected_bios != builtin_bios && require_m1_hle_bios)
    {
       show_warning_message("Pokemon ROM Hack (M1) detected, forcing built-in BIOS", 2500);
-      memcpy(bios_rom, open_gba_bios_rom, sizeof(bios_rom));
+      memcpy(bios_rom, open_gba_bios_rom, sizeof(open_gba_bios_rom));
    }
 
 #ifdef HAVE_DYNAREC
@@ -1439,6 +1439,8 @@ bool retro_load_game(const struct retro_game_info* info)
       if (link_sio_open(environ_cb))
          serial_mode = SERIAL_MODE_LINK_CABLE;
    }
+   else if (serial_setting == SERIAL_MODE_RFU)
+      rfu_link_open(environ_cb);
 
    reset_gba();
 
@@ -1579,6 +1581,8 @@ void retro_run(void)
 
    if (serial_mode == SERIAL_MODE_LINK_CABLE)
       link_sio_frame_start();
+   else if (serial_mode == SERIAL_MODE_RFU)
+      rfu_link_frame_start();
 
    /* This runs just a frame */
    #ifdef HAVE_DYNAREC
@@ -1605,6 +1609,7 @@ void retro_run(void)
    switch (serial_mode) {
    case SERIAL_MODE_RFU:
      rfu_frame_update();
+     rfu_link_frame_end();
      break;
    case SERIAL_MODE_SERIAL_POKE:
      serialpoke_frame_update();

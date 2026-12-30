@@ -153,7 +153,7 @@ defsymbl(a64_update_gba)
   store_registers()                       // save out registers
 
   mov w0, reg_cycles                      // load remaining cycles
-  bl update_gba                           // update GBA state
+  bl update_gba_dynarec                   // update GBA state
 
   tbnz w0, #31, return_to_main            // exit if a new frame is ready
 
@@ -240,11 +240,36 @@ defsymbl(a64_cheat_hook)
 #define ibtc_key_thumb()                                                     ;\
   orr w1, w0, #1                                                             ;\
 
+// A program that only has such branches gets no events from the direct ones. So
+// these look too, but only if the last one is long overdue.
+
+#define indirect_check_events(type)                                          ;\
+  cmn reg_cycles, #1, lsl #12             /* less than -4096?              */;\
+  b.mi indirect_event_##type                                                 ;\
+
+indirect_event_arm:
+  and w0, w0, #0xFFFFFFFC
+  b indirect_event
+indirect_event_thumb:
+  and w0, w0, #0xFFFFFFFE
+indirect_event:
+  str w0, [reg_base, #REG_PC]
+  consolidate_flags(w0)
+  store_registers()
+  mov w0, reg_cycles
+  bl update_gba_dynarec
+  tbnz w0, #31, return_to_main
+  and reg_cycles, w0, 0x7fff
+  ldr w0, [reg_base, #REG_PC]
+  b lookup_pc
+
 defsymbl(a64_indirect_branch_arm)
+  indirect_check_events(arm)
   ibtc_key_arm()
   ibtc_branch(arm)
 
 defsymbl(a64_indirect_branch_thumb)
+  indirect_check_events(thumb)
   ibtc_key_thumb()
   ibtc_branch(thumb)
 
@@ -254,11 +279,13 @@ defsymbl(a64_indirect_branch_dual)
   add w0, w0, #2                          // two LSB are cleared after
   and w2, w2, #0xFFFFFFDF                 // going to ARM mode
   str w2, [reg_base, #REG_CPSR]
+  indirect_check_events(arm)
   ibtc_key_arm()
   ibtc_branch(arm)
 1:
   orr w2, w2, #0x20                       // going to Thumb mode
   str w2, [reg_base, #REG_CPSR]
+  indirect_check_events(thumb)
   ibtc_key_thumb()
   ibtc_branch(thumb)
 
@@ -398,24 +425,24 @@ defsymbl(a64_execute_block_user)
   ret
 .size a64_execute_block_user, .-a64_execute_block_user
 
-// The cached stub supplies the actual VRAM PC, including for direct exits.
-// No VRAM opcodes are translated, so writes/DMA cannot leave stale code.
-defsymbl(execute_vram_arm)
+// Runs code outside the BIOS, RAM and ROM in the interpreter. Its entry has the
+// PC, including for direct exits. None of it is translated, so writes/DMA cannot leave stale code.
+defsymbl(execute_uncached_arm)
   str w0, [reg_base, #REG_PC]
   consolidate_flags(w0)
   bic w0, w0, #0x20
-  b execute_vram_common
+  b execute_uncached_common
 
-defsymbl(execute_vram_thumb)
+defsymbl(execute_uncached_thumb)
   str w0, [reg_base, #REG_PC]
   consolidate_flags(w0)
   orr w0, w0, #0x20
 
-execute_vram_common:
+execute_uncached_common:
   str w0, [reg_base, #REG_CPSR]
   store_registers()
   mov w0, reg_cycles
-  bl execute_arm_vram
+  bl execute_arm_uncached
   tbnz w0, #31, return_to_main
   and reg_cycles, w0, #0x7fff
   ldr w0, [reg_base, #REG_PC]
@@ -573,7 +600,9 @@ ld_slow_##load_type:                      /* Slow C path                   */;\
   .quad ld_slow_##aload_type              /* 0x0E: backup                  */;\
   .quad ld_slow_##aload_type              /* 0x0F: ignore                  */;\
 
-// Aligned load is a bit special
+// For the single word of a block load. Input:
+// w0: address (aligned)
+// w1: PC value
 defsymbl(execute_aligned_load32)
   tst w0, #(0xf0000000)
   lsr w3, w0, #24
@@ -581,14 +610,15 @@ defsymbl(execute_aligned_load32)
   add x4, reg_base, (MEM_TBL_OFF + 5*136)
   ldr x3, [x4, x3, lsl #3]
   br x3
-ld_slow_aligned_u32:                      // Slow C path for multiple loads
+ld_slow_aligned_u32:                      // Slow C path
+  str w1, [reg_base, #REG_PC]             // write out PC
   str lr, [reg_base, #REG_SAVE]           // Save LR
   store_registers()
   bl read_memory32
   ldr lr, [reg_base, #REG_SAVE]
   load_registers()
   ret
-ld_ioram_aligned_u32:                     // As ld_ioram_u32, PC in memory
+ld_ioram_aligned_u32:                     // As ld_ioram_u32
   tst w0, #0x00fffff0
   b.ne 8f
   and w0, w0, #(0x3ff)
@@ -605,14 +635,88 @@ ld_ioram_aligned_u32:                     // As ld_ioram_u32, PC in memory
   ldr w0, [x3, x0]
   ret
 ld_bios_aligned_u32:
-  ldr w3, [reg_base, #REG_PC]             // Are we running the BIOS
-  lsr w3, w3, #24
+  lsr w3, w1, #24                         // Are we running the BIOS
   cbnz w3, ld_slow_aligned_u32
   and w0, w0, #(0x7fff)                   // BIOS only 16 KB
   add x3, reg_base, #(RDMAP_OFF)
   ldr x3, [x3]
   ldr w0, [x3, x0]
   ret
+
+
+// Finds where the words of a block load are. Input:
+// w0: address (aligned)
+// w1: PC value
+// w2: offset from the first word to the last one
+// Returns a pointer to the first one in x3, and does not change GBA registers.
+
+defsymbl(a64_block_load)
+  lsr w3, w0, #24
+  add x4, x0, x2
+  sub w3, w3, #2                          // Regions 2 to 12, but not 4 (I/O)
+  eor x4, x4, x0                          // All in the same 32KB page
+  cmp w3, #10
+  ccmp w3, #2, #4, ls
+  b.eq 1f
+  lsr x4, x4, #15
+  lsr w3, w0, #15
+  cbnz x4, 1f
+  add x4, reg_base, #(RDMAP_OFF)
+  ldr x4, [x4, x3, lsl #3]                // x4 = page
+  and w3, w0, #(0x7fff)
+  cbz x4, 1f                              // not mapped, go slow
+  add x3, x4, x3
+  ret
+1:
+  str w1, [reg_base, #REG_PC]             // write out PC
+  str lr, [reg_base, #REG_SAVE]
+  store_registers()
+  mov w1, w2
+  bl read_block
+  mov x3, x0
+  ldr lr, [reg_base, #REG_SAVE]
+  load_registers()
+  ret
+.size a64_block_load, .-a64_block_load
+
+// Finds where the words of a block store go. Input:
+// w0: address (aligned)
+// Returns a pointer in x3, or 0 in w0 if that is not RAM or VRAM, or less than 16
+// words before the end of it.
+
+defsymbl(a64_block_store)
+  lsr w4, w0, #24
+  cmp w4, #3
+  b.ne 1f
+  and w3, w0, #0x7fff
+  add w4, w3, #60
+  tbnz w4, #15, 9f
+  add x4, reg_base, #(IWRAM_OFF+0x8000)
+  add x3, x4, x3
+  ret
+1:
+  cmp w4, #2
+  b.ne 2f
+  and w3, w0, #0x3ffff
+  add w4, w3, #60
+  tbnz w4, #18, 9f
+  add x4, reg_base, #EWRAM_OFF
+  add x3, x4, x3
+  ret
+2:
+  cmp w4, #6
+  b.ne 9f
+  and w3, w0, #0x1ffff
+  add w4, w3, #60
+  cmp w4, #0x18, lsl #12
+  b.hs 9f
+  add x4, reg_base, #VRAM_OFF
+  add x3, x4, x3
+  ret
+9:
+  mov w0, #0
+  ret
+.size a64_block_store, .-a64_block_store
 
 
 execute_load_builder( u8,  ldrb, 0, 0, read_memory8)
@@ -856,7 +960,7 @@ write_epilogue:
 
 cpu_sleep_loop:
   mov w0, reg_cycles                      // load remaining cycles
-  bl update_gba                           // update GBA until CPU isn't halted
+  bl update_gba_halt                      // update GBA until CPU isn't halted
 
   tbnz w0, #31, return_to_main            // a frame has been completed -> exit
 

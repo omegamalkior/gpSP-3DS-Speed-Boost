@@ -1,0 +1,34 @@
+# Rebuild the embedded 16 KiB open BIOS, independently of the core.
+# Run make -C bios -f Makefile.open check with devkitARM on PATH.
+CROSS ?= arm-none-eabi-
+OUT ?= build-open
+CC := $(CROSS)gcc
+OBJCOPY := $(CROSS)objcopy
+ARCH := -mcpu=arm7tdmi -mthumb-interwork
+CFLAGS := -Wall -O2 -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
+          $(ARCH) -mtune=arm7tdmi -fomit-frame-pointer -ffast-math -std=c99 \
+          -Iinclude -Isource
+OBJS := $(addprefix $(OUT)/,core.s.o divide.s.o reset.s.o helper.arm.c.o \
+        logo.c.o logo_data.c.o softwareinterrupts.c.o multiboot.o)
+
+.PHONY: all check install
+all: $(OUT)/open_gba_bios.bin
+check: all
+	cmp $(OUT)/open_gba_bios.bin open_gba_bios.bin
+install: all
+	cp $(OUT)/open_gba_bios.bin open_gba_bios.bin
+
+$(OUT):
+	mkdir -p $@
+$(OUT)/%.s.o: source/%.s | $(OUT)
+	$(CC) $(ARCH) -c $< -o $@
+$(OUT)/%.arm.c.o: source/%.arm.c include/tonc.h | $(OUT)
+	$(CC) $(CFLAGS) -marm -c $< -o $@
+$(OUT)/%.c.o: source/%.c include/tonc.h source/logo_data.h | $(OUT)
+	$(CC) $(CFLAGS) -mthumb -c $< -o $@
+$(OUT)/multiboot.o: $(OUT)/multiboot.s.o
+	$(OBJCOPY) --rename-section .text=.multiboot $< $@
+$(OUT)/open_gba_bios.elf: $(OBJS) bios.ld
+	$(CC) $(ARCH) -nostdlib -Wl,-T,bios.ld -o $@ $(OBJS)
+$(OUT)/open_gba_bios.bin: $(OUT)/open_gba_bios.elf
+	$(OBJCOPY) --pad-to 0x4000 -O binary $< $@

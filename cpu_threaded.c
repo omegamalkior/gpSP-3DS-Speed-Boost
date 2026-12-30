@@ -257,6 +257,12 @@ typedef struct
     arm_block_memory(access_type, offset_type, writeback_type, yes);          \
   }                                                                           \
 
+#if defined(ARM64_ARCH) || defined(MIPS_ARCH)
+/* For the block loads that emitted code can not do by itself, as the words have
+ * to be read one by one. They are left here for it. */
+static u32 block_words[16];
+#endif
+
 /* Include the right emitter headers */
 #if defined(MIPS_ARCH)
   #include "mips/mips_emit.h"
@@ -335,9 +341,15 @@ void translate_icache_sync() {
       pc_address_block = load_gamepak_page(pc_region & 0x3FF);                \
   }                                                                           \
 
+/* The interpreter does nothing for the condition that is reserved (NV) */
+#define arm_nop_if_reserved()                                                 \
+  if((opcode >> 28) == 0x0F)                                                  \
+    opcode = 0xE1A00000   /* mov r0, r0 */                                    \
+
 #define translate_arm_instruction()                                           \
   check_pc_region(pc);                                                        \
   opcode = readaddress32(pc_address_block, (pc & 0x7FFF));                    \
+  arm_nop_if_reserved();                                                      \
   condition = block_data[block_data_position].condition;                      \
                                                                               \
   if((condition != last_condition) || (condition >= 0x20))                    \
@@ -2627,6 +2639,30 @@ static u32 deferred_exit_count = 0;
 static u32 deferred_exit_capacity = 0;
 static u32 translate_depth = 0;
 
+/* Blocks are linked to those that they branch to, which are translated along with
+   them. What a program that crashed runs can branch to so many that they do not
+   fit in the cache, or replace each other all the time. Then this is false, and
+   each is translated when it is run. */
+static bool link_blocks = true;
+static u32 cache_full_count = 0;     /* In one frame */
+static u32 cache_full_frame = 0;
+
+static void translation_cache_full(bool ram_region)
+{
+  if(cache_full_frame != frame_counter)
+  {
+    cache_full_frame = frame_counter;
+    cache_full_count = 0;
+  }
+  if(++cache_full_count == 3)
+    link_blocks = false;
+
+  if(ram_region)
+    clear_translation_cache_ram();
+  else
+    flush_translation_cache_rom();
+}
+
 u8 function_cc *block_lookup_translate_arm(u32 pc);
 u8 function_cc *block_lookup_translate_thumb(u32 pc);
 
@@ -2705,22 +2741,14 @@ static bool process_deferred_exits(void)
   pc &= ~0x01                                                                 \
 
 
-#ifdef HAVE_VRAM_INTERPRETER
-#define vram_lookup_region case 0x06:
-#else
-#define vram_lookup_region
-#endif
-
 #define block_lookup_translate_builder(type)                                  \
 u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
 {                                                                             \
   u8 pcregion = (pc >> 24);                                                   \
-  u16 *location;                                                              \
-  u32 block_tag;                                                              \
                                                                               \
   block_lookup_address_pc_##type();                                           \
                                                                               \
-  switch(pcregion)                                                            \
+  switch(pc_has_blocks(pc) ? pcregion : 0)                                    \
   {                                                                           \
     case 0x2:                                                                 \
     case 0x3:                                                                 \
@@ -2731,7 +2759,7 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
       /* Allocate a tag if not a valid one, and initialize header */          \
       if (!VALID_TAG(*tagp)) {                                                \
         if (ram_block_tag <= LAST_TAG_NUM + 2) {                              \
-          flush_translation_cache_ram();                                      \
+          translation_cache_full(true);                                      \
           return NULL;                                                        \
         }                                                                     \
         allocate_tag_##type(tagp);                                            \
@@ -2764,9 +2792,8 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
       return NULL;                                                            \
     }                                                                         \
                                                                               \
-    vram_lookup_region                                                        \
-    case 0x0:                                                                 \
-    case 0x8 ... 0xD:                                                         \
+    /* The BIOS, the ROM, and the entries for where there are no blocks */    \
+    default:                                                                  \
     {                                                                         \
       u32 key = pc | thumb;                                                   \
       u32 hash_target = ((key * 2654435761U) >> (32 - ROM_BRANCH_HASH_BITS))  \
@@ -2811,12 +2838,6 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
       return NULL;                                                            \
     }                                                                         \
   }                                                                           \
-                                                                              \
-  /* Do not return NULL since it could indeed happen that some branch         \
-     points to some random place (perhaps due to being garbage). This can     \
-     happen when especulatively compiling code in RAM. Perhaps the game       \
-     patches these instructions later, which would trigger a flush */         \
-  return (u8*)(~0);                                                           \
 }                                                                             \
 
 block_lookup_translate_builder(arm);
@@ -2894,6 +2915,7 @@ u8 function_cc *block_lookup_address_thumb(u32 pc)
 
 #define arm_load_opcode()                                                     \
   opcode = readaddress32(pc_address_block, (block_end_pc & 0x7FFF));          \
+  arm_nop_if_reserved();                                                      \
   condition = opcode >> 28;                                                   \
                                                                               \
   opcode &= 0xFFFFFFF;                                                        \
@@ -3073,6 +3095,7 @@ u8 function_cc *block_lookup_address_thumb(u32 pc)
 
 #define MAX_BLOCK_SIZE   1024   // 2/4KiB blocks max
 #define MAX_EXITS          32   // This covers 99% blocks
+#define MAX_BLOCK_CODE (64 * 1024) // MIPS has branches of 128KiB at most
 
 block_data_type block_data[MAX_BLOCK_SIZE];
 block_exit_type block_exits[MAX_EXITS];
@@ -3102,6 +3125,7 @@ block_exit_type block_exits[MAX_EXITS];
 #define scan_block(type, smc_write_op)                                        \
 {                                                                             \
   __label__ block_end;                                                        \
+  block_ends = false;                                                         \
   /* Find the end of the block */                                             \
   do                                                                          \
   {                                                                           \
@@ -3149,7 +3173,10 @@ block_exit_type block_exits[MAX_EXITS];
         }                                                                     \
                                                                               \
         if(i < 0)                                                             \
+        {                                                                     \
+          block_ends = true;                                                  \
           break;                                                              \
+        }                                                                     \
       }                                                                       \
       if(block_exit_position == MAX_EXITS)                                    \
         break;                                                                \
@@ -3208,25 +3235,22 @@ if (ram_region) {                                                             \
   }                                                                           \
 }                                                                             \
 
-/* ROM-cache entries for VRAM contain only an immutable PC and a branch to
- * the interpreter bridge. In particular, speculative/direct branch linking
- * must not change reg[PC] while compiling some other block. */
-#ifdef HAVE_VRAM_INTERPRETER
-#define translate_vram_entry(type)                                           \
-  if ((pc >> 24) == 0x06) {                                                  \
-    translation_ptr = rom_translation_ptr;                                   \
-    if (translation_ptr > rom_translation_cache + ROM_TRANSLATION_CACHE_SIZE \
-                          - TRANSLATION_CACHE_LIMIT_THRESHOLD) {             \
-      flush_translation_cache_rom();                                         \
-      return false;                                                          \
-    }                                                                        \
-    generate_vram_interpreter(type);                                         \
-    rom_translation_ptr = translation_ptr;                                   \
-    return true;                                                             \
+/* Code outside the BIOS, RAM and ROM is not translated. Its entry in the ROM
+ * cache is only a branch to the interpreter with its PC, which is a constant:
+ * linking a branch to it must not change reg[PC] while another block is being
+ * compiled. */
+#define translate_uncached_entry(type)                                        \
+  if (!pc_has_blocks(pc)) {                                                   \
+    translation_ptr = rom_translation_ptr;                                    \
+    if (translation_ptr > rom_translation_cache + ROM_TRANSLATION_CACHE_SIZE  \
+                          - TRANSLATION_CACHE_LIMIT_THRESHOLD) {              \
+      translation_cache_full(false);                                          \
+      return false;                                                           \
+    }                                                                         \
+    generate_uncached_entry(type);                                            \
+    rom_translation_ptr = translation_ptr;                                    \
+    return true;                                                              \
   }
-#else
-#define translate_vram_entry(type)
-#endif
 
 bool translate_block_arm(u32 pc, bool ram_region)
 {
@@ -3236,33 +3260,37 @@ bool translate_block_arm(u32 pc, bool ram_region)
   u32 last_condition;
   u32 pc_region = (pc >> 15);
   u32 new_pc_region;
-  u8 *pc_address_block = memory_map_read[pc_region];
+  u8 *pc_address_block;
   u32 block_start_pc = pc;
   u32 block_end_pc = pc;
   u32 block_exit_position = 0;
   s32 block_data_position = 0;
+  bool block_ends;      /* With a branch that is always taken */
   u32 branch_target;
   u32 cycle_count = 0;
   u8 *translation_target;
   u8 *backpatch_address = NULL;
   u8 *translation_ptr = NULL;
+  u8 *block_code;
   u8 *translation_cache_limit = NULL;
   s32 i;
   u32 flag_status;
   generate_block_extra_vars_arm();
   arm_fix_pc();
-  translate_vram_entry(arm);
+  translate_uncached_entry(arm);
 
+  pc_address_block = memory_map_read[pc_region];
   if(!pc_address_block)
     pc_address_block = load_gamepak_page(pc_region & 0x3FF);
 
+  generate_block_cold_reset();
   if (ram_region) {
     translation_ptr = ram_translation_ptr;
     translation_cache_limit = &ram_translation_cache[
        RAM_TRANSLATION_CACHE_SIZE - TRANSLATION_CACHE_LIMIT_THRESHOLD
        - (0x10000 - ram_block_tag) / 2 * sizeof(ramtag_type)];
     if (translation_ptr + generate_block_cold_size() >= translation_cache_limit) {
-      flush_translation_cache_ram();
+      translation_cache_full(true);
       return false;
     }
   } else {
@@ -3272,8 +3300,8 @@ bool translate_block_arm(u32 pc, bool ram_region)
      TRANSLATION_CACHE_LIMIT_THRESHOLD;
   }
 
+  block_code = translation_ptr;
   generate_block_prologue();
-  generate_block_cold_reset();
 
   /* This is a function because it's used a lot more than it might seem (all
      of the data processing functions can access it), and its expansion was
@@ -3321,16 +3349,20 @@ bool translate_block_arm(u32 pc, bool ram_region)
     translate_arm_instruction();
     block_data_position++;
 
+    /* End the block here if its code gets too long */
+    if(translation_ptr - block_code > MAX_BLOCK_CODE && pc != block_end_pc)
+    {
+      block_end_pc = pc;
+      block_ends = false;
+    }
+
     /* If it went too far the cache needs to be flushed and the process
        restarted. Because we might already be nested several stages in
        a simple recursive call here won't work, it has to pedal out to
        the beginning. */
 
     if(translation_ptr + generate_block_cold_size() > translation_cache_limit) {
-      if (ram_region)
-        flush_translation_cache_ram();
-      else
-        flush_translation_cache_rom();
+      translation_cache_full(ram_region);
       return false;
     }
 
@@ -3349,7 +3381,12 @@ bool translate_block_arm(u32 pc, bool ram_region)
   }
 
   /* Unconditionally generate translation targets. In case we hit one or
-     in the unlikely case that block was too big (and not finalized) */
+     in the unlikely case that block was too big (and not finalized). A
+     program can get here without any branch, so events are checked too. */
+  if(!block_ends || cycle_count)
+  {
+    generate_event_check(arm);
+  }
   generate_translation_gate(arm);
   generate_block_cold_stubs();
 
@@ -3369,8 +3406,16 @@ bool translate_block_arm(u32 pc, bool ram_region)
     }
     else
     {
+      if(!link_blocks && branch_target != 0x00000008)
+      {
+        /* External branch, look it up each time */
+        generate_branch_patch_unconditional(block_exits[i].branch_source,
+         translation_ptr);
+        pc = branch_target;
+        generate_translation_gate(arm);
+      }
       /* External branch, queue for the outermost lookup to resolve */
-      if(!defer_external_exit(block_exits[i].branch_source,
+      else if(!defer_external_exit(block_exits[i].branch_source,
        branch_target, 0))
         return false;
     }
@@ -3391,33 +3436,37 @@ bool translate_block_thumb(u32 pc, bool ram_region)
   u32 condition;
   u32 pc_region = (pc >> 15);
   u32 new_pc_region;
-  u8 *pc_address_block = memory_map_read[pc_region];
+  u8 *pc_address_block;
   u32 block_start_pc = pc;
   u32 block_end_pc = pc;
   u32 block_exit_position = 0;
   s32 block_data_position = 0;
+  bool block_ends;      /* With a branch that is always taken */
   u32 branch_target;
   u32 cycle_count = 0;
   u8 *translation_target;
   u8 *backpatch_address = NULL;
   u8 *translation_ptr = NULL;
+  u8 *block_code;
   u8 *translation_cache_limit = NULL;
   s32 i;
   u32 flag_status;
   generate_block_extra_vars_thumb();
   thumb_fix_pc();
-  translate_vram_entry(thumb);
+  translate_uncached_entry(thumb);
 
+  pc_address_block = memory_map_read[pc_region];
   if(!pc_address_block)
     pc_address_block = load_gamepak_page(pc_region & 0x3FF);
 
+  generate_block_cold_reset();
   if (ram_region) {
     translation_ptr = ram_translation_ptr;
     translation_cache_limit = &ram_translation_cache[
        RAM_TRANSLATION_CACHE_SIZE - TRANSLATION_CACHE_LIMIT_THRESHOLD
        - (0x10000 - ram_block_tag) / 2 * sizeof(ramtag_type)];
     if (translation_ptr + generate_block_cold_size() >= translation_cache_limit) {
-      flush_translation_cache_ram();
+      translation_cache_full(true);
       return false;
     }
   } else {
@@ -3426,8 +3475,8 @@ bool translate_block_thumb(u32 pc, bool ram_region)
        ROM_TRANSLATION_CACHE_SIZE - TRANSLATION_CACHE_LIMIT_THRESHOLD];
   }
 
+  block_code = translation_ptr;
   generate_block_prologue();
-  generate_block_cold_reset();
 
   /* This is a function because it's used a lot more than it might seem (all
      of the data processing functions can access it), and its expansion was
@@ -3473,6 +3522,13 @@ bool translate_block_thumb(u32 pc, bool ram_region)
     translate_thumb_instruction();
     block_data_position++;
 
+    /* End the block here if its code gets too long */
+    if(translation_ptr - block_code > MAX_BLOCK_CODE && pc != block_end_pc)
+    {
+      block_end_pc = pc;
+      block_ends = false;
+    }
+
     /* If it went too far the cache needs to be flushed and the process
        restarted. Because we might already be nested several stages in
        a simple recursive call here won't work, it has to pedal out to
@@ -3480,10 +3536,7 @@ bool translate_block_thumb(u32 pc, bool ram_region)
 
     if(translation_ptr + generate_block_cold_size() > translation_cache_limit)
     {
-      if (ram_region)
-        flush_translation_cache_ram();
-      else
-        flush_translation_cache_rom();
+      translation_cache_full(ram_region);
       return false;
     }
 
@@ -3497,7 +3550,12 @@ bool translate_block_thumb(u32 pc, bool ram_region)
   }
 
   /* Unconditionally generate translation targets. In case we hit one or
-     in the unlikely case that block was too big (and not finalized) */
+     in the unlikely case that block was too big (and not finalized). A
+     program can get here without any branch, so events are checked too. */
+  if(!block_ends || cycle_count)
+  {
+    generate_event_check(thumb);
+  }
   generate_translation_gate(thumb);
   generate_block_cold_stubs();
 
@@ -3517,8 +3575,16 @@ bool translate_block_thumb(u32 pc, bool ram_region)
     }
     else
     {
+      if(!link_blocks && branch_target != 0x00000008)
+      {
+        /* External branch, look it up each time */
+        generate_branch_patch_unconditional(block_exits[i].branch_source,
+         translation_ptr);
+        pc = branch_target;
+        generate_translation_gate(thumb);
+      }
       /* External branch, queue for the outermost lookup to resolve */
-      if(!defer_external_exit(block_exits[i].branch_source,
+      else if(!defer_external_exit(block_exits[i].branch_source,
        branch_target, 1))
         return false;
     }
@@ -3544,7 +3610,77 @@ void init_bios_hooks(void)
   rom_cache_watermark = (u32)(rom_translation_ptr - rom_translation_cache);
 }
 
+#if defined(ARM64_ARCH)
+/* Reads the words of a block. The address is aligned, and the PC is set. */
+const u32 *function_cc read_block(u32 address, u32 last_offset)
+{
+  u32 i;
+  for (i = 0; i <= last_offset / 4; i++)
+    block_words[i] = read_memory32(address + i * 4);
+  return block_words;
+}
+#elif defined(MIPS_ARCH)
+/* A block transfer through SP that is not to EWRAM nor IWRAM, or that may go
+ * past the end of them, where they start again. The emitted code goes on to
+ * transfer the registers, so it gets a buffer: with the words to load, or if
+ * they are stored here already, for it to write to. It works with the distance
+ * to IWRAM. list has the registers, and bit 16 for a store. */
+u32 function_cc transfer_stack_block(u32 list, u32 pc, u32 address)
+{
+  u32 i, word = 0;
+
+  address &= ~3U;
+  reg[REG_PC] = pc;
+  for (i = 0; i < 16; i++) {
+    if (!((list >> i) & 1))
+      continue;
+    if (list & 0x10000)
+      write_memory32(address, i == REG_PC ? pc + 12 : reg[i]);
+    else
+      block_words[word++] = read_memory32(address);
+    address += 4;
+  }
+  return (u32)block_words - (u32)&iwram[0x8000];
+}
+#endif
+
+/* A store to code that was translated discards all blocks in RAM. A program that
+   does so all the time, mostly one that crashed, would only be translated again
+   and again. Time would hardly go on either, as what ran of the block until then
+   is not counted. So if that happens too often in a frame, the interpreter gets
+   the code in RAM for the next ones. */
+#define MAX_CODE_STORES  2048
+#define INTERPRET_FRAMES 60
+
+u32 block_regions = BLOCK_REGIONS;
+static u32 code_stores = 0;
+static u32 code_stores_frame = 0;
+
 void flush_translation_cache_ram(void)
+{
+  if(code_stores_frame != frame_counter)
+  {
+    code_stores_frame = frame_counter;
+    code_stores = 0;
+  }
+  if(++code_stores == MAX_CODE_STORES)
+    block_regions &= ~BLOCK_REGIONS_RAM;
+  clear_translation_cache_ram();
+}
+
+/* Runs a frame */
+u32 execute_arm_translate(u32 cycles)
+{
+  if(block_regions != BLOCK_REGIONS &&
+   frame_counter - code_stores_frame > INTERPRET_FRAMES)
+  {
+    block_regions = BLOCK_REGIONS;
+    clear_translation_cache_ram();
+  }
+  return execute_arm_translate_internal(cycles, &reg[0]);
+}
+
+void clear_translation_cache_ram(void)
 {
   ibtc_clear();
   /* Flushes RAM caches avoiding doing too much work (ie. wiping unused memory) */
@@ -3603,6 +3739,10 @@ void flush_translation_cache_rom(void)
 void init_dynarec_caches(void)
 {
   /* Initialize caches so that we can start initalizing the emitter. */
+  link_blocks = true;
+  cache_full_count = 0;
+  block_regions = BLOCK_REGIONS;
+  code_stores = 0;
   ibtc_clear();
   rom_translation_ptr = last_rom_translation_ptr = &rom_translation_cache[0];
   memset(rom_branch_hash, 0, sizeof(rom_branch_hash));
@@ -3630,10 +3770,6 @@ void flush_dynarec_caches(void)
   ewram_code_max = 0x40000;
   iwram_code_min = 0;
   iwram_code_max = 0x8000;
-  reg[REG_IWRAM_CODE_MIN] = ~0U;
-  reg[REG_IWRAM_CODE_MAX] =  0U;
-  reg[REG_EWRAM_CODE_MIN] = ~0U;
-  reg[REG_EWRAM_CODE_MAX] =  0U;
-  flush_translation_cache_ram();
+  clear_translation_cache_ram();
 }
 

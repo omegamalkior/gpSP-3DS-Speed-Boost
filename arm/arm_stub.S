@@ -200,7 +200,7 @@ defsymbl(arm_update_gba_##name)                                              ;\
                                                                              ;\
   store_registers_##mode()                /* save out registers            */;\
   cycles_##return_op()                    /* remaining cycles in arg0      */;\
-  call_c_function(update_gba)             /* update GBA state              */;\
+  call_c_function(update_gba_dynarec)     /* update GBA state              */;\
                                                                              ;\
   cmp r0, #0                              /* check MSB for frame completion*/;\
   blt return_to_main                                                         ;\
@@ -303,8 +303,36 @@ cheat_hook_builder(thumb)
 @ Input:
 @ r0: PC to branch to
 
+@ A program that only has such branches gets no events from the direct ones. So
+@ these look too, but only if the last one is long overdue.
+
+#define indirect_check_events(mode)                                          ;\
+  cmp reg_cycles, #4096                   /* it counts up to zero          */;\
+  bge indirect_event_##mode                                                  ;\
+
+#define indirect_event_builder(mode, bits)                                   ;\
+indirect_event_##mode:                                                       ;\
+  bic r0, r0, bits                                                           ;\
+  str r0, [reg_base, #REG_PC]                                                ;\
+  collapse_flags(r0)                                                         ;\
+  store_registers_##mode()                                                   ;\
+  b indirect_event                                                           ;\
+
+indirect_event_builder(arm, #3)
+indirect_event_builder(thumb, #1)
+
+indirect_event:
+  mvn r0, reg_cycles
+  call_c_function(update_gba_dynarec)
+  cmp r0, #0
+  blt return_to_main
+  bic reg_cycles, r0, #0xF0000000
+  mvn reg_cycles, reg_cycles
+  b lookup_pc
+
 defsymbl(arm_indirect_branch_arm)
   save_flags()
+  indirect_check_events(arm)
   ibtc_key_arm()
   ibtc_lookup()
   call_c_function(block_lookup_address_arm)
@@ -314,6 +342,7 @@ defsymbl(arm_indirect_branch_arm)
 
 defsymbl(arm_indirect_branch_thumb)
   save_flags()
+  indirect_check_events(thumb)
   ibtc_key_thumb()
   ibtc_lookup()
   call_c_function(block_lookup_address_thumb)
@@ -326,6 +355,7 @@ defsymbl(arm_indirect_branch_dual_arm)
   tst r0, #0x01                           @ check lower bit
   bne 1f                                  @ if set going to Thumb mode
   add r0, #2                              @ two LSB are cleared after
+  indirect_check_events(arm)
   ibtc_key_arm()
   ibtc_lookup()
   call_c_function(block_lookup_address_arm)
@@ -338,6 +368,7 @@ defsymbl(arm_indirect_branch_dual_arm)
   load_registers_thumb()                  @ load in Thumb registers
   orr r1, r1, #0x20                       @ set Thumb mode
   str r1, [reg_base, #REG_CPSR]           @ store flags
+  indirect_check_events(thumb)
   ibtc_key_thumb()
   ibtc_lookup()
   call_c_function(block_lookup_address_thumb)
@@ -350,6 +381,7 @@ defsymbl(arm_indirect_branch_dual_thumb)
   save_flags()
   tst r0, #0x01                           @ check lower bit
   beq 1f                                  @ if set going to ARM mode
+  indirect_check_events(thumb)
   ibtc_key_thumb()
   ibtc_lookup()
   call_c_function(block_lookup_address_thumb)
@@ -363,6 +395,7 @@ defsymbl(arm_indirect_branch_dual_thumb)
   bic r1, r1, #0x20                       @ clear Thumb mode
   str r1, [reg_base, #REG_CPSR]           @ store flags
   add r0, #2                              @ two LSB are cleared after
+  indirect_check_events(arm)
   ibtc_key_arm()
   ibtc_lookup()
   call_c_function(block_lookup_address_arm)
@@ -742,26 +775,26 @@ block_store_builder(arm_block_store_safe, block_tag_check_and_return, #1)
 
 @ Uses sp as reg_base; must hold consistently true.
 
-@ Interpret VRAM, then resume the appropriate cached register map/mode.
-defsymbl(execute_vram_arm)
+@ Interpret code outside the BIOS, RAM and ROM, then resume the appropriate cached register map/mode.
+defsymbl(execute_uncached_arm)
   save_flags()
   str r0, [reg_base, #REG_PC]
   store_registers_arm()
   collapse_flags(r0)
   bic r0, r0, #0x20
-  b execute_vram_common
+  b execute_uncached_common
 
-defsymbl(execute_vram_thumb)
+defsymbl(execute_uncached_thumb)
   save_flags()
   str r0, [reg_base, #REG_PC]
   store_registers_thumb()
   collapse_flags(r0)
   orr r0, r0, #0x20
 
-execute_vram_common:
+execute_uncached_common:
   str r0, [reg_base, #REG_CPSR]
   mvn r0, reg_cycles
-  bl execute_arm_vram
+  bl execute_arm_uncached
   cmp r0, #0
   blt return_to_main
   bic reg_cycles, r0, #0xF0000000
@@ -1085,7 +1118,7 @@ write_epilogue:
   mvn r0, reg_cycles                      @ setup for update_gba
 
 cpu_sleep_loop:
-  call_c_function(update_gba)             @ update GBA until CPU isn't halted
+  call_c_function(update_gba_halt)        @ update GBA until CPU isn't halted
 
   cmp r0, #0
   blt return_to_main                      @ New frame if bit 31 is set. Exit

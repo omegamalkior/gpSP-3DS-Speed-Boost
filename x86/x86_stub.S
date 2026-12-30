@@ -171,7 +171,7 @@ defsymbl(x86_update_gba)
   collapse_flags                      # update cpsr, trashes ecx and edx
 
   mov REG_CYCLES, CARG1_REG           # Load remaining cycles as arg0
-  CALL_FUNC(update_gba)               # process the next event
+  CALL_FUNC(update_gba_dynarec)       # process the next event
 
   # did we just complete a frame? go back to main then
   test %eax, %eax                     # Bit 31 set, means new frame completed
@@ -218,9 +218,8 @@ defsymbl(x86_update_gba)
 #endif
   add $ADDR_SIZE_BYTES, STACK_REG     # remove current return addr
   mov REG_SAVE(REG_BASE), %ecx
-  lea 1(FULLREG(ax)), FULLREG(dx)
-  cmp $1, FULLREG(dx)                 # failed lookups and bad targets
-  jbe 8f                              # are not cached
+  test FULLREG(ax), FULLREG(ax)       # failed lookups are not cached
+  jz 8f
   ibtc_index
   mov %ecx, IBTC_OFF(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
   mov FULLREG(ax), (IBTC_OFF + ADDR_SIZE_BYTES)(REG_BASE, FULLREG(dx), ADDR_SIZE_BYTES)
@@ -239,12 +238,39 @@ defsymbl(x86_update_gba)
   or $1, %ecx
 .endm
 
+# A program that only has such branches gets no events from the direct ones. So
+# these look too, but only if the last one is long overdue.
+
+#define OVERDUE_CYCLES  -4096
+
+.macro indirect_check_events target
+  cmp $OVERDUE_CYCLES, REG_CYCLES
+  jl \target
+.endm
+
+indirect_event_arm:
+  and $~3, %eax
+  jmp indirect_event
+indirect_event_thumb:
+  and $~1, %eax
+indirect_event:
+  mov %eax, REG_PC(REG_BASE)
+  collapse_flags
+  mov REG_CYCLES, CARG1_REG
+  CALL_FUNC(update_gba_dynarec)
+  test %eax, %eax
+  js return_to_main
+  mov %eax, REG_CYCLES
+  and $0x7fff, REG_CYCLES
+  jmp lookup_pc
+
 # Indirect branch that will definitely go to ARM code, IE anything that
 # changes the PC in ARM mode except for BX and data processing to PC with
 # the S bit set.
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_arm)
+  indirect_check_events indirect_event_arm
   ibtc_key_arm
   ibtc_branch fnm(block_lookup_address_arm)
 
@@ -253,6 +279,7 @@ defsymbl(x86_indirect_branch_arm)
 
 # arg0 (always in eax): GBA address to branch to
 defsymbl(x86_indirect_branch_thumb)
+  indirect_check_events indirect_event_thumb
   ibtc_key_thumb
   ibtc_branch fnm(block_lookup_address_thumb)
 
@@ -266,33 +293,35 @@ defsymbl(x86_indirect_branch_dual)
   jnz 1f
   add $2, %eax                        # two LSB are cleared after
   andl $~0x20, REG_CPSR(REG_BASE)     # going to ARM mode
+  indirect_check_events indirect_event_arm
   ibtc_key_arm
   ibtc_branch fnm(block_lookup_address_arm)
 1:
   orl $0x20, REG_CPSR(REG_BASE)       # going to Thumb mode
+  indirect_check_events indirect_event_thumb
   ibtc_key_thumb
   ibtc_branch fnm(block_lookup_address_thumb)
 
 
-# Enter mutable GBA VRAM through the interpreter. The generated VRAM stub puts
+# Run code outside the BIOS, RAM and ROM in the interpreter. Its entry puts
 # the exact guest PC in eax and jumps here without adding another host return
 # address, so return_to_main keeps the normal stack discipline.
-defsymbl(execute_vram_arm)
+defsymbl(execute_uncached_arm)
   sub $ADDR_SIZE_BYTES, STACK_REG     # entered by jmp: fake the return slot lookup_pc/return_to_main pop
   mov %eax, REG_PC(REG_BASE)
   collapse_flags
   andl $~0x20, REG_CPSR(REG_BASE)
-  jmp execute_vram_common
+  jmp execute_uncached_common
 
-defsymbl(execute_vram_thumb)
+defsymbl(execute_uncached_thumb)
   sub $ADDR_SIZE_BYTES, STACK_REG     # entered by jmp: fake the return slot lookup_pc/return_to_main pop
   mov %eax, REG_PC(REG_BASE)
   collapse_flags
   orl $0x20, REG_CPSR(REG_BASE)
 
-execute_vram_common:
+execute_uncached_common:
   mov REG_CYCLES, CARG1_REG
-  CALL_FUNC(execute_arm_vram)
+  CALL_FUNC(execute_arm_uncached)
 
   test %eax, %eax
   js return_to_main
@@ -376,7 +405,7 @@ write_epilogue:
 
 cpu_sleep_loop:
   mov REG_CYCLES, CARG1_REG   # Load remaining cycles as arg0
-  CALL_FUNC(update_gba)       # process the next event
+  CALL_FUNC(update_gba_halt)  # process the next event
 
   # did we just complete a frame (MSB set)? go back to main then
   test %eax, %eax
@@ -495,6 +524,63 @@ ext_store_palette32:
   add $2, %eax                # go to next address
   shr $16, %edx               # go to next 16bits
   jmp ext_store_palette16b    # write next 16bits
+
+
+# Block transfers: finds the memory at the address in eax, for up to 16 words. Sets
+# Z if the block has to be transferred word by word, or returns its host address
+# in ecx (and keeps eax).
+
+#define block_region(region, size, offset, next)                             ;\
+  cmp $region, %ecx                                                          ;\
+  jne next                                                                   ;\
+  mov %eax, %ecx                                                             ;\
+  and $(size - 4), %ecx                                                      ;\
+  cmp $(size - 60), %ecx                    /* never equal if it is below */ ;\
+  jae 9f                                                                     ;\
+  lea offset(REG_BASE, FULLREG(cx)), FULLREG(cx)                             ;\
+  ret                                                                        ;\
+
+#define block_ram(next)                                                      ;\
+  mov %eax, %ecx                                                             ;\
+  shr $24, %ecx                                                              ;\
+  block_region(3, 0x8000,  (IWRAM_OFF + 0x8000), 1f)                         ;\
+1:                                                                           ;\
+  block_region(2, 0x40000, EWRAM_OFF, 2f)                                    ;\
+2:                                                                           ;\
+  cmp $6, %ecx                                                               ;\
+  jne next                                                                   ;\
+  mov %eax, %ecx                                                             ;\
+  and $0x1FFFC, %ecx                                                         ;\
+  cmp $(0x18000 - 60), %ecx                                                  ;\
+  jae 9f                                                                     ;\
+  lea VRAM_OFF(REG_BASE, FULLREG(cx)), FULLREG(cx)                           ;\
+  ret                                                                        ;\
+
+defsymbl(x86_block_store)
+  block_ram(9f)
+9:
+  cmp %eax, %eax
+  ret
+
+defsymbl(x86_block_load)
+  block_ram(3f)
+3:
+  lea -8(%ecx), %edx
+  cmp $5, %edx
+  jae 9f
+  mov %eax, %esi
+  shr $15, %esi
+  mov RDMAP_OFF(REG_BASE, FULLREG(si), ADDR_SIZE_BYTES), FULLREG(cx)
+  JUMP_CX_ZERO 9f                           # the page is not loaded
+  mov %eax, %edx
+  and $0x7FFC, %edx
+  cmp $(0x8000 - 60), %edx
+  jae 9f
+  lea (FULLREG(cx), FULLREG(dx)), FULLREG(cx)
+  ret
+9:
+  cmp %eax, %eax
+  ret
 
 
 # Memory load routines

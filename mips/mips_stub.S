@@ -124,7 +124,7 @@ symbol:
 .equ SUPERVISOR_LR,       ((3 * (7 * 4)) + (6 * 4) + REGMODE_BASE)
 .equ FNPTRS_MEMOPS,       (REGMODE_BASE + 196)
 .equ FNPTRS_BASE,         (FNPTRS_MEMOPS + 960*2)
-.equ IBTC_OFF,            (FNPTRS_BASE + 12*4)
+.equ IBTC_OFF,            (FNPTRS_BASE + 13*4)
 
 #define reg_cycles        $17
 
@@ -247,7 +247,7 @@ defsymbl(mips_update_gba)
   collapse_flags                  # update cpsr
   save_registers                  # save registers
   move $4, reg_cycles             # Remaining cycles as asg0
-  cfncall update_gba, 0           # process the next event
+  cfncall update_gba_dynarec, 0           # process the next event
 
   bltz $2, return_to_main         # Exit if a frame is complete (bit 31 is set)
 
@@ -323,9 +323,7 @@ return_to_main:
   cfncall \target, \targetid
   restore_registers
   lw $5, REG_SAVE($16)
-  addiu $1, $2, 1
-  sltiu $1, $1, 2                 # failed lookups and bad targets
-  bne $1, $0, 8f                  # are not cached
+  beq $2, $0, 8f                  # failed lookups are not cached
   nop
   ibtc_entry_addr
   sw $5, IBTC_OFF($6)
@@ -345,11 +343,40 @@ return_to_main:
   ori $5, $4, 1
 .endm
 
+# A program that only has such branches gets no events from the direct ones. So
+# these look too, but only if the last one is long overdue.
+
+.macro indirect_check_events target
+  slti $1, reg_cycles, -4096
+  bne $1, $0, \target
+  nop
+.endm
+
+indirect_event_arm:
+  srl $4, $4, 2
+  j indirect_event
+  sll $4, $4, 2                   # (delay slot)
+indirect_event_thumb:
+  srl $4, $4, 1
+  sll $4, $4, 1
+indirect_event:
+  sw $4, REG_PC($16)
+  collapse_flags
+  save_registers
+  move $4, reg_cycles
+  cfncall update_gba_dynarec, 0
+  bltz $2, return_to_main         # Exit if a frame is complete (bit 31 is set)
+  and reg_cycles, $2, 0x7FFF      # (delay slot)
+  j lookup_pc
+  nop
+
 defsymbl(mips_indirect_branch_arm)
+  indirect_check_events indirect_event_arm
   ibtc_key_arm
   ibtc_branch block_lookup_address_arm, 1
 
 defsymbl(mips_indirect_branch_thumb)
+  indirect_check_events indirect_event_thumb
   ibtc_key_thumb
   ibtc_branch block_lookup_address_thumb, 2
 
@@ -361,36 +388,38 @@ defsymbl(mips_indirect_branch_dual)
   addiu $1, $0, -33
   and $2, $2, $1                  # going to ARM mode
   sw $2, REG_CPSR($16)
+  indirect_check_events indirect_event_arm
   ibtc_key_arm
   ibtc_branch block_lookup_address_arm, 1
 1:
   ori $2, $2, 0x20                # going to Thumb mode
   sw $2, REG_CPSR($16)
+  indirect_check_events indirect_event_thumb
   ibtc_key_thumb
   ibtc_branch block_lookup_address_thumb, 2
 
 
-# Enter mutable GBA VRAM through the interpreter. The generated VRAM stub puts
+# Run code outside the BIOS, RAM and ROM in the interpreter. Its entry puts
 # the exact guest PC in $4 and jumps here. Guest registers are saved to reg[]
 # before C runs and lookup_pc reloads them when returning to translated code.
-defsymbl(execute_vram_arm)
+defsymbl(execute_uncached_arm)
   sw $4, REG_PC($16)
   collapse_flags                  # full CPSR remains in $2
   addiu $1, $zero, -33            # ~(1 << 5)
   and $2, $2, $1                  # force ARM mode
-  b execute_vram_common
+  b execute_uncached_common
   sw $2, REG_CPSR($16)
 
-defsymbl(execute_vram_thumb)
+defsymbl(execute_uncached_thumb)
   sw $4, REG_PC($16)
   collapse_flags                  # full CPSR remains in $2
   ori $2, $2, 0x20               # force Thumb mode
   sw $2, REG_CPSR($16)
 
-execute_vram_common:
+execute_uncached_common:
   save_registers
   move $4, reg_cycles
-  cfncall execute_arm_vram, 10
+  cfncall execute_arm_uncached, 10
 
   bltz $2, return_to_main
   and reg_cycles, $2, 0x7FFF      # delay slot; harmless on frame exit
@@ -424,7 +453,7 @@ defsymbl(write_io_epilogue)
 
 cpu_sleep_loop:
   move $4, reg_cycles             # Remaining cycles as asg0
-  cfncall update_gba, 0           # process the next event
+  cfncall update_gba_halt, 3           # process the next event
 
   bltz $2, return_to_main         # Exit if a frame is complete (bit 31 is set)
 
@@ -508,6 +537,93 @@ defsymbl(mips_execute_block_user)
   restore_registers
   jr $ra
   nop
+
+# Finds where a block transfer through SP goes (see generate_stack_pointer)
+# $4: registers, and bit 16 for a store
+# $5: pc
+# $6: address
+# returns in $5 the distance of its host address from iwram+0x8000
+
+defsymbl(mips_stack_block)
+  srl $1, $6, 24
+  addiu $2, $1, -3
+  beq $2, $0, 1f                  # a mirror of IWRAM
+  addiu $2, $1, -2
+  bne $2, $0, 2f
+  lui $2, 0x3                     # EWRAM, which is 128KB after it
+
+  ori $2, $2, 0xFFFC
+  and $5, $6, $2
+  addiu $2, $2, -0x3C             # 0x3FFC0: up to 16 words fit
+  sltu $1, $2, $5
+  bne $1, $0, 2f
+  lui $1, 0x2
+  jr $ra
+  addu $5, $5, $1
+1:
+  andi $5, $6, 0x7FFC
+  sltiu $1, $5, 0x7FC4            # up to 16 words fit
+  beq $1, $0, 2f
+  nop
+  jr $ra
+  nop
+2:                                # other memory, or it may wrap around
+  sw $ra, REG_SAVE3($16)
+  save_registers
+  cfncall transfer_stack_block, 12
+  lw $ra, REG_SAVE3($16)
+  restore_registers
+  jr $ra
+  addu $5, $2, $0
+
+# The same for loads from any address. They are nearly always in memory that has a
+# pointer for each 32KB.
+
+defsymbl(mips_block_load)
+  srl $1, $6, 24
+  addiu $2, $1, -2                # regions 2 to 12, but not 4 (I/O)
+  sltiu $2, $2, 11
+  beq $2, $0, 2b
+  addiu $2, $1, -4
+  beq $2, $0, 2b
+  andi $1, $6, 0x7FFC
+  sltiu $2, $1, 0x7FC4            # up to 16 words fit
+  beq $2, $0, 2b
+  srl $2, $6, 15
+  sll $2, $2, 2
+  addu $2, $2, $16
+  lw $2, -0x8000($2)              # the map is right before the registers
+  beq $2, $0, 2b
+  addu $1, $1, $2
+  lw $2, (0x1800-0x8000)($16)     # iwram+0x8000, from the map as well
+  jr $ra
+  subu $5, $1, $2
+
+# Finds where the words of a block store go.
+# $6: address (aligned)
+# returns a pointer in $5, or 0 if that is not RAM or VRAM, or less than 16 words
+# before the end of 32KB
+
+defsymbl(mips_block_store)
+  srl $1, $6, 24
+  addiu $2, $1, -2
+  sltiu $2, $2, 2
+  bne $2, $0, 1f                  # EWRAM or IWRAM
+  addiu $2, $1, -6
+  bne $2, $0, 9f                  # not VRAM
+1:
+  andi $1, $6, 0x7FFF
+  sltiu $2, $1, 0x7FC4            # up to 16 words fit
+  beq $2, $0, 9f
+  srl $2, $6, 15
+  sll $2, $2, 2
+  addu $2, $2, $16
+  lw $5, -0x8000($2)              # the map of what is read is the same for these
+  jr $ra
+  addu $5, $5, $1
+9:
+  jr $ra
+  addu $5, $0, $0
 
 # $4: pc to restore to
 # returns in $4
@@ -649,8 +765,7 @@ defsymbl(execute_arm_translate_internal)
 .bss
 .align 6
 
-# Ensure iwram+0x8000 and ewram addresses have identical 31..16 bits
-# We place them at 128KB offset to ensure so.
+# mips_stack_block needs ewram to be 128KB after iwram+0x8000
 defsymbl(iwram)
   .space 0x10000
 defsymbl(vram)
@@ -695,18 +810,20 @@ defobj(tmemst)
 defobj(thnjal)
   .space 960
 fnptrs:
-  .long update_gba                     # 0
+  .long update_gba_dynarec             # 0
   .long block_lookup_address_arm       # 1
   .long block_lookup_address_thumb     # 2
-  .long 0                              # 3 (unused)
+  .long update_gba_halt                # 3
   .long flush_translation_cache_ram    # 4
   .long set_cpu_mode                   # 5
   .long execute_spsr_restore_body      # 6
   .long execute_store_cpsr_body        # 7
   .long process_cheats                 # 8
   .long check_and_raise_interrupts     # 9
-  .long execute_arm_vram               # 10
+  .long execute_arm_uncached               # 10
   .long execute_arm_block_user         # 11
+  .long transfer_stack_block           # 12
+  .org fnptrs + (IBTC_OFF - FNPTRS_BASE)   # an error if there are more of them
 defobj(ibtc_table)
   .space 0x2000   # 1024 entries of {key, host address}
 

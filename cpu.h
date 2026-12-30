@@ -35,7 +35,7 @@ typedef u32 cpu_mode_type;
 #define MODE_SUPERVISOR   0x13
 #define MODE_ABORT        0x14
 #define MODE_UNDEFINED    0x15
-#define MODE_INVALID      0x16
+#define MODE_INVALID      MODE_UNDEFINED
 
 // Discards privilege bit
 #define REG_MODE(m) (reg_mode[(m) & 0xF])
@@ -123,7 +123,26 @@ extern u32 instruction_count;
 void execute_arm(u32 cycles);
 /* Interpret mutable VRAM until execution leaves it or a frame completes.
  * Returns the same cycle-count/frame-complete encoding as update_gba(). */
-u32 function_cc execute_arm_vram(u32 cycles);
+u32 function_cc execute_arm_uncached(u32 cycles);
+/* update_gba for the dynarecs. The first skips the rounds of loops that wait, the
+ * second is for a store that stops the CPU or changes when the next event is. */
+u32 function_cc update_gba_dynarec(int remaining_cycles);
+u32 function_cc update_gba_halt(int remaining_cycles);
+
+/* Whether the dynarecs translate code at an address: in the BIOS, RAM and ROM.
+ * They leave the rest to execute_arm_uncached. For a while that can include the
+ * RAM, see flush_translation_cache_ram. */
+#define BLOCK_REGIONS     0x3F0D
+#define BLOCK_REGIONS_RAM 0x000C
+#ifdef HAVE_DYNAREC
+extern u32 block_regions;
+#else
+#define block_regions BLOCK_REGIONS
+#endif
+
+#define pc_has_blocks(pc)                                                     \
+  (((pc) >> 24) < 16 && ((block_regions >> ((pc) >> 24)) & 1))                \
+
 u32 check_and_raise_interrupts(void);
 cpu_alert_type check_interrupt(void);
 cpu_alert_type flag_interrupt(irq_type irq_raised);
@@ -153,6 +172,8 @@ bool cpu_read_savestate(const u8 *src);
 
 u8 function_cc *block_lookup_address_arm(u32 pc);
 u8 function_cc *block_lookup_address_thumb(u32 pc);
+const u32 *function_cc read_block(u32 address, u32 last_offset);
+u32 function_cc transfer_stack_block(u32 list, u32 pc, u32 address);
 bool translate_block_arm(u32 pc, bool ram_region);
 bool translate_block_thumb(u32 pc, bool ram_region);
 
@@ -185,6 +206,7 @@ extern u32 rom_branch_hash[ROM_BRANCH_HASH_SIZE];
 
 void flush_translation_cache_rom(void);
 void flush_translation_cache_ram(void);
+void clear_translation_cache_ram(void);
 void dump_translation_cache(void);
 void init_dynarec_caches(void);
 void flush_dynarec_caches(void);

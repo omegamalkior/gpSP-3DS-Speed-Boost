@@ -43,13 +43,14 @@ void arm_indirect_branch_arm(u32 address);
 void arm_indirect_branch_thumb(u32 address);
 void arm_indirect_branch_dual_arm(u32 address);
 void arm_indirect_branch_dual_thumb(u32 address);
-void execute_vram_arm(u32 address);
-void execute_vram_thumb(u32 address);
+void execute_uncached_arm(u32 address);
+void execute_uncached_thumb(u32 address);
 
-#define HAVE_VRAM_INTERPRETER
-#define generate_vram_interpreter(type)                                      \
+/* Code in VRAM and where there is no memory is not translated: its entry only
+ * branches to the interpreter, which runs until there are blocks again. */
+#define generate_uncached_entry(type)                                         \
   arm_load_imm_32bit(reg_a0, pc);                                             \
-  arm_load_imm_32bit(reg_a1, (u32)execute_vram_##type);                         \
+  arm_load_imm_32bit(reg_a1, (u32)execute_uncached_##type);                   \
   ARM_BX(0, reg_a1);
 
 void execute_store_cpsr(u32 new_cpsr);
@@ -2467,9 +2468,9 @@ static void emit_cold_stubs(u8 **tptr)
   u8 *block_skip;                                                             \
                                                                               \
   thumb_generate_load_reg(reg_s0, base_reg);                                  \
-  ARM_BIC_REG_IMM(0, reg_s0, reg_s0, 0x03, 0);                                \
   thumb_block_address_preadjust_##pre_op();                                   \
   thumb_block_address_postadjust_##post_op(base_reg);                         \
+  ARM_BIC_REG_IMM(0, reg_s0, reg_s0, 0x03, 0);                                \
   if(block_words >= 2)                                                        \
   {                                                                           \
     cycle_count += bit_count[reg_list];                                       \
@@ -2591,6 +2592,14 @@ void *div6, *divarm7;
   cycle_count += 14 + 32;                                                     \
   generate_function_call(divarm7);
 
+/* Processes an event if it is time for it, and goes on */
+#define generate_event_check(type)                                            \
+{                                                                             \
+  u8 *event_checked;                                                          \
+  generate_branch_cycle_update(event_checked, pc, type);                      \
+  generate_branch_patch_unconditional(event_checked, translation_ptr);        \
+}                                                                             \
+
 #define generate_translation_gate(type)                                       \
   generate_update_pc(pc);                                                     \
   generate_indirect_branch_no_cycle_update(type)                              \
@@ -2702,8 +2711,5 @@ void init_emitter(bool must_swap) {
 }
 
 u32 execute_arm_translate_internal(u32 cycles, void *regptr);
-u32 execute_arm_translate(u32 cycles) {
-  return execute_arm_translate_internal(cycles, &reg[0]);
-}
 
 #endif

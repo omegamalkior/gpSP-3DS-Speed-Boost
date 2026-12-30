@@ -4,11 +4,10 @@ INCFLAGS   := -I$(CORE_DIR)/libretro -I$(LIBRETRO_COMM_DIR)/include  -I$(CORE_DI
 
 SOURCES_ASM := $(CORE_DIR)/bios_data.S
 
-SOURCES_CC := $(CORE_DIR)/video.cc \
-              $(CORE_DIR)/cpu.cc
-
 SOURCES_C := $(CORE_DIR)/main.c \
+             $(CORE_DIR)/cpu.c \
              $(CORE_DIR)/gba_memory.c \
+             $(CORE_DIR)/video.c \
              $(CORE_DIR)/savestate.c \
              $(CORE_DIR)/input.c \
              $(CORE_DIR)/sound.c \
@@ -18,6 +17,7 @@ SOURCES_C := $(CORE_DIR)/main.c \
              $(CORE_DIR)/gbp.c \
              $(CORE_DIR)/rfu.c \
              $(CORE_DIR)/serial_proto.c \
+             $(CORE_DIR)/link_bus.c \
              $(CORE_DIR)/link_sio.c \
              $(CORE_DIR)/libretro/libretro.c \
              $(CORE_DIR)/gba_cc_lut.c \

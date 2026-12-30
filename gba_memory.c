@@ -190,10 +190,20 @@ static void sound_control_x(u32 value)
    write_ioreg(REG_SOUNDCNT_X, value);
 }
 
+/* How far a sample of a FIFO moves in the output: the rate of the timer over that of
+ * the output. A timer can overflow in each cycle. That would be 256, which does not
+ * fit: it would be 0, and sound_timer would never get to the end of the sample. */
+#define MAX_FREQUENCY_STEP 0xFF000000U
+
+static fixed8_24 timer_frequency_step(u32 timer_reload)
+{
+  const u64 step = ((u64)GBC_BASE_RATE_INT << 24) /
+                   ((u64)sound_frequency * MAX(timer_reload, 1));
+  return (fixed8_24)MIN(step, MAX_FREQUENCY_STEP);
+}
+
 #define sound_update_frequency_step(timer_number)                             \
-  timer[timer_number].frequency_step =                                        \
-   (fixed8_24)(((u64)GBC_BASE_RATE_INT << 24) /                               \
-    ((u64)sound_frequency * (timer_reload)))                                  \
+  timer[timer_number].frequency_step = timer_frequency_step(timer_reload)     \
 
 /* Main */
 extern timer_type timer[4];
@@ -204,7 +214,7 @@ static const u32 prescale_table[] = { 0, 6, 8, 10 };
  * gs->rate (the ioreg copy goes stale when the sweep unit mutates the rate);
  * noise recomputes from REG_SOUND4CNT_H (bits 0-2 and 4-7 survive the 0x40FF
  * write mask). Timer steps use reload << prescale as in count_timer /
- * trigger_timer; zero reloads are skipped. */
+ * trigger_timer. */
 void sound_frequency_changed(void)
 {
    u32 i;
@@ -219,8 +229,7 @@ void sound_frequency_changed(void)
    for(i = 0; i < 2; i++)
    {
       u32 timer_reload = timer[i].reload << timer[i].prescale;
-      if(timer_reload)
-         sound_update_frequency_step(i);
+      sound_update_frequency_step(i);
    }
 }
 
@@ -456,7 +465,8 @@ const u32 def_seq_cycles[16][2] =
 };
 
 
-u8 bios_rom[1024 * 16];
+/* (16KB, but the memory map and code that is fetched have 32KB pages) */
+u8 bios_rom[1024 * 32];
 
 // Up to 128kb, store SRAM, flash ROM, or EEPROM here.
 u8 gamepak_backup[1024 * 128];
@@ -2135,7 +2145,7 @@ void function_cc write_gpio(u32 address, u32 value) {
 static inline void capture_prefetch_before_write(u32 address, u32 width_bits)
 {
 #ifdef HAVE_DYNAREC
-  if (dynarec_enable && (reg[REG_PC] >> 24) != 0x06)
+  if (dynarec_enable && pc_has_blocks(reg[REG_PC]))
     return;
 #endif
   u32 is_thumb = (reg[REG_CPSR] & 0x20) != 0;
@@ -2986,6 +2996,13 @@ u8 *load_gamepak_page(u32 physical_index)
   // Nothing to load past the end of the ROM: the bus holds the address.
   if (physical_index >= rom_blocks)
     return &gamepak_open_bus[(physical_index & 3) * 32 * 1024];
+
+  /* It can be here already: a PC in a region without memory also ends up on
+   * a ROM page. With a second copy of it in the queue, evicting one would
+   * unmap the other, and a queue full of copies of a page that is in use
+   * would have nothing to evict. */
+  if (memory_map_read[(0x8000000 / (32 * 1024)) + physical_index])
+    return memory_map_read[(0x8000000 / (32 * 1024)) + physical_index];
 
   u32 entry = evict_gamepak_page();
   u32 block_idx = entry / 32;

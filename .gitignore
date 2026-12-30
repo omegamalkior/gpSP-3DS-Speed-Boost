@@ -14,9 +14,16 @@ tests/rtc_test.gba
 tests/savestate_test
 tests/savestate_test.exe
 tests/savestate_test.gba
+tests/video_test
+tests/video_test.exe
+tests/proto_test
+tests/proto_test.exe
 tests/link_test
 tests/link_test.exe
-tests/link_test.gba
+tests/link_test?.gba
 tests/cpu_test
 tests/cpu_test.exe
 tests/cpu_test.gba
+bios/multiboot/bios.elf
+bios/multiboot/bios.bin
+bios/build-open/

@@ -49,17 +49,23 @@ else ifeq ($(CPU_ARCH), x86_32)
 CPU_CFLAGS  += -DX86_ARCH
 endif
 
-rtc_test: rtc_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+rtc_test: rtc_test.c $(SOURCES_C) $(SOURCES_ASM)
 	$(RTC_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
-savestate_test: savestate_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+savestate_test: savestate_test.c $(SOURCES_C) $(SOURCES_ASM)
 	$(TEST_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
-cpu_test: cpu_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+cpu_test: cpu_test.c $(SOURCES_C) $(SOURCES_ASM)
 	$(TEST_CC) $(CPU_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
 
-link_test: link_test.c $(SOURCES_C) $(SOURCES_CC) $(SOURCES_ASM)
+link_test: link_test.c $(SOURCES_C) $(SOURCES_ASM)
 	$(TEST_CC) $(CPU_CFLAGS) $(INCFLAGS) -o $@ $^ -lm
+
+proto_test: proto_test.c $(CORE_DIR)/serial_proto.c
+	$(TEST_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^
+
+video_test: video_test.c $(CORE_DIR)/video.c
+	$(TEST_CC) $(TEST_CFLAGS) $(INCFLAGS) -o $@ $^
 
 rtc: rtc_test
 	@for m in $(RTC_MODES); do echo "== $$m"; ./rtc_test $$m || exit 1; done
@@ -73,4 +79,10 @@ cpu: cpu_test
 link: link_test
 	$(TEST_RUN) ./link_test
 
-.PHONY: rtc savestate cpu link
+proto: proto_test
+	$(TEST_RUN) ./proto_test
+
+video: video_test
+	$(TEST_RUN) ./video_test
+
+.PHONY: rtc savestate cpu link proto video
