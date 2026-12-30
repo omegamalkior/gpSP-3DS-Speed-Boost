@@ -20,8 +20,6 @@
 #include "common.h"
 #include "cpu_instrument.h"
 
-extern u32 pipe_valid, pipe_pc[2], pipe_op[2];
-
 /* A store must not change either opcode already in the ARM7 pipeline. */
 static INLINE u32 prefetched_opcode(u32 pc, u32 step, u32 opcode)
 {

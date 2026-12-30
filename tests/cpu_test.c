@@ -43,25 +43,31 @@ static const u32 code_store_ignore[] = {
    0x600c4904, 0xe7fe604d, 0x03007f00, 0x09000100, 0x00000100, 0x02000000,
 };
 
-/* Copy six words to VRAM (executed by the interpreter even with a JIT).
+/* Copy six words to VRAM (interpreted) or work RAM (also recompiled).
+ * The destination word is MOV r1, #0x06000000, #0x03000000 or #0x02000000.
  * STR and STM overwrite the two instructions already in the pipeline.
  * The original MOVs must still store 1 and 2, never the new value 9.
  * In ARM, r2 points to the next word. In Thumb, ADR points to the word
  * containing the two following halfwords. Return the results in EWRAM. */
-#define PREFETCH_COPY                                                       \
-  0xe3a00402, 0xe3a01406, 0xe28f2010, 0xe8b201f8, 0xe88101f8, 0xe8920018
-#define PREFETCH_ARM(store)                                                 \
-  PREFETCH_COPY, 0xe2812004, 0xe12fff11, store, 0xe3a05001, 0xe3a06002,    \
+#define PREFETCH_COPY(dst)                                                  \
+  0xe3a00402, dst, 0xe28f2010, 0xe8b201f8, 0xe88101f8, 0xe8920018
+#define PREFETCH_ARM(dst, store)                                            \
+  PREFETCH_COPY(dst), 0xe2812004, 0xe12fff11, store, 0xe3a05001, 0xe3a06002,    \
   0xe8800060, 0xeafffffe, 0, 0xe3a05009, 0xe3a06009
-#define PREFETCH_THUMB(store)                                               \
-  PREFETCH_COPY, 0xe2811001, 0xe12fff11, store, 0x25022401, 0xe7fec030,    \
+#define PREFETCH_THUMB(dst, store)                                          \
+  PREFETCH_COPY(dst), 0xe2811001, 0xe12fff11, store, 0x25022401, 0xe7fec030,    \
   0, 0, 0, 0x25092409, 0
 
-static const u32 arm_str_next[] = { PREFETCH_ARM(0xe5823000) };
-static const u32 arm_str_second[] = { PREFETCH_ARM(0xe5824004) };
-static const u32 arm_stm_next[] = { PREFETCH_ARM(0xe8820018) };
-static const u32 thumb_str_next[] = { PREFETCH_THUMB(0x6013a200) };
-static const u32 thumb_stm_next[] = { PREFETCH_THUMB(0xc208a200) };
+static const u32 arm_str_next[] = { PREFETCH_ARM(0xe3a01406, 0xe5823000) };
+static const u32 arm_str_second[] = { PREFETCH_ARM(0xe3a01406, 0xe5824004) };
+static const u32 arm_stm_next[] = { PREFETCH_ARM(0xe3a01406, 0xe8820018) };
+static const u32 thumb_str_next[] = { PREFETCH_THUMB(0xe3a01406, 0x6013a200) };
+static const u32 thumb_stm_next[] = { PREFETCH_THUMB(0xe3a01406, 0xc208a200) };
+static const u32 arm_str_iwram[] = { PREFETCH_ARM(0xe3a01403, 0xe5823000) };
+static const u32 arm_str_ewram[] = { PREFETCH_ARM(0xe3a01402, 0xe5824004) };
+static const u32 arm_stm_iwram[] = { PREFETCH_ARM(0xe3a01403, 0xe8820018) };
+static const u32 thumb_str_ewram[] = { PREFETCH_THUMB(0xe3a01402, 0x6013a200) };
+static const u32 thumb_stm_iwram[] = { PREFETCH_THUMB(0xe3a01403, 0xc208a200) };
 #undef PREFETCH_THUMB
 #undef PREFETCH_ARM
 #undef PREFETCH_COPY
@@ -810,6 +816,11 @@ static const struct cpu_case cases[] = {
    CASE("ARM STM to both instructions", arm_stm_next,     4, 0, 1, 2),
    CASE("Thumb STR to both instructions", thumb_str_next, 4, 0, 1, 2),
    CASE("Thumb STM to both instructions", thumb_stm_next, 4, 0, 1, 2),
+   CASE("ARM STR in IWRAM", arm_str_iwram, 4, 0, 1, 2),
+   CASE("ARM STR in EWRAM", arm_str_ewram, 4, 0, 1, 2),
+   CASE("ARM STM in IWRAM", arm_stm_iwram, 4, 0, 1, 2),
+   CASE("Thumb STR in EWRAM", thumb_str_ewram, 4, 0, 1, 2),
+   CASE("Thumb STM in IWRAM", thumb_stm_iwram, 4, 0, 1, 2),
    CASE("store to an ignored region", code_store_ignore,  4, 0, 2, 2),
    CASE("indirect branches",          code_indirect,      4, 0, 112, 80),
    CASE("swap on the open bus",       code_swap_open,     4, 0,

@@ -3663,7 +3663,9 @@ void flush_translation_cache_ram(void)
     code_stores_frame = frame_counter;
     code_stores = 0;
   }
-  if(++code_stores == MAX_CODE_STORES)
+  /* A tagged store can overwrite the next two instructions. Consume
+   * their old values in the interpreter before translating RAM again. */
+  if(++code_stores == MAX_CODE_STORES || pipe_valid)
     block_regions &= ~BLOCK_REGIONS_RAM;
   clear_translation_cache_ram();
 }
@@ -3671,7 +3673,7 @@ void flush_translation_cache_ram(void)
 /* Runs a frame */
 u32 execute_arm_translate(u32 cycles)
 {
-  if(block_regions != BLOCK_REGIONS &&
+  if(block_regions != BLOCK_REGIONS && !pipe_valid &&
    frame_counter - code_stores_frame > INTERPRET_FRAMES)
   {
     block_regions = BLOCK_REGIONS;

@@ -733,6 +733,8 @@ defsymbl(name)                                                               ;\
   ldr r1, [reg_base, #REG_CPSR]                                              ;\
   tst r1, #0x20                                                              ;\
   store_registers_cond()                                                     ;\
+  ldr r1, [lr]                            /* Same PC contract as STR. */       ;\
+  str r1, [reg_base, #REG_PC]                                                  ;\
   ldr r1, [lr, #8]                                                           ;\
   mov r2, safe                                                               ;\
   call_c_function(arm_block_store_slow)   /* r0 = address past the words   */;\
@@ -887,24 +889,24 @@ ext_io_store_u##store_type:                                                  ;\
 ext_store_iwram_u##store_type:                                               ;\
   save_flags()                                                               ;\
   mask_addr_##store_type(15)              /* Mask to mirror memory (+align)*/;\
-  add r2, reg_base, #(IWRAM_OFF+0x8000)   /* r2 = iwram base               */;\
-  str_op r1, [r0, r2]                     /* store data                    */;\
-  sub r2, r2, #0x8000                     /* r2 = iwram smc base           */;\
-  load_op r1, [r0, r2]                    /* r1 = SMC sentinel             */;\
-  cmp r1, #0                              /* Check value, should be zero   */;\
-  bne 3f                                  /* if so perform smc write       */;\
+  add r2, reg_base, #IWRAM_OFF            /* Test the tag before the store. */ ;\
+  load_op r2, [r0, r2]                                                         ;\
+  cmp r2, #0                                                                   ;\
+  bne 4f                                                                       ;\
+  add r2, reg_base, #(IWRAM_OFF+0x8000)                                        ;\
+  str_op r1, [r0, r2]                                                          ;\
   restore_flags()                                                            ;\
   add pc, lr, #4                          /* return                        */;\
                                                                              ;\
 ext_store_ewram_u##store_type:                                               ;\
   save_flags()                                                               ;\
   mask_addr_##store_type(18)              /* Mask to mirror memory (+align)*/;\
-  add r2, reg_base, #EWRAM_OFF            /* r2 = ewram base               */;\
-  str_op r1, [r0, r2]                     /* store data                    */;\
-  add r2, r2, #0x40000                    /* r2 = ewram smc base           */;\
-  load_op r1, [r0, r2]                    /* r1 = SMC sentinel             */;\
-  cmp r1, #0                              /* Check value, should be zero   */;\
-  bne 3f                                  /* if so perform smc write       */;\
+  add r2, reg_base, #(EWRAM_OFF+0x40000)                                       ;\
+  load_op r2, [r0, r2]                                                         ;\
+  cmp r2, #0                                                                   ;\
+  bne 5f                                                                       ;\
+  add r2, reg_base, #EWRAM_OFF                                                 ;\
+  str_op r1, [r0, r2]                                                          ;\
   restore_flags()                                                            ;\
   add pc, lr, #4                          /* return                        */;\
                                                                              ;\
@@ -927,9 +929,15 @@ ext_store_oam_ram_u##store_type:                                             ;\
   str r2, [reg_base, #OAM_UPDATED]        /* write non zero to signal      */;\
   add pc, lr, #4                          /* return                        */;\
                                                                              ;\
-3: /* Flush RAM cache and "resume" execution via re-compile */               ;\
-  ldr r0, [lr]                            /* load PC                       */;\
-  str r0, [reg_base, #REG_PC]             /* write out PC                  */;\
+4:                                                                             ;\
+  orr r0, r0, #0x03000000                                                      ;\
+  b 3f                                                                         ;\
+5:                                                                             ;\
+  orr r0, r0, #0x02000000                                                      ;\
+3:                                                                             ;\
+  ldr r2, [lr]                            /* Publish the next PC before a  */  ;\
+  str r2, [reg_base, #REG_PC]             /* write into prefetched code.   */  ;\
+  call_c_function(write_memory##store_type)                                    ;\
   call_c_function(flush_translation_cache_ram)                               ;\
   b resume_pc                             /* continue execution            */;\
 

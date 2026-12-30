@@ -2145,7 +2145,9 @@ void function_cc write_gpio(u32 address, u32 value) {
    modifying code in RAM/VRAM overwrites its own immediate prefetch window. */
 static inline void capture_prefetch_before_write(u32 address, u32 width_bits)
 {
-#ifdef HAVE_DYNAREC
+  /* ARM publishes the next PC before storing to tagged code. Other
+   * recompiler backends do not provide that guarantee. */
+#if defined(HAVE_DYNAREC) && !defined(ARM_ARCH)
   if (dynarec_enable && pc_has_blocks(reg[REG_PC]))
     return;
 #endif
@@ -2155,8 +2157,20 @@ static inline void capture_prefetch_before_write(u32 address, u32 width_bits)
   u32 p1 = p0 + step;
   u32 bytes = width_bits >> 3;
   u32 w_start = address & ~(bytes - 1);
-  u32 w_end = w_start + bytes;
+  u32 w_end;
   u32 idx;
+  /* The ARM store helper passes a physical offset in its memory region.
+   * Compare in the alias being executed, including mirrored work RAM. */
+  if ((p0 >> 24) == (address >> 24))
+  {
+    if ((p0 >> 24) == 3)
+      w_start = (p0 & ~0x7FFFu) | (w_start & 0x7FFFu);
+    else if ((p0 >> 24) == 2)
+      w_start = (p0 & ~0x3FFFFu) | (w_start & 0x3FFFFu);
+  }
+  w_end = w_start + bytes;
+  if (w_start >= p1 + step || w_end <= p0)
+    return;
   for (idx = 0; idx < 2; idx++)
   {
     u32 p = idx ? p1 : p0;
