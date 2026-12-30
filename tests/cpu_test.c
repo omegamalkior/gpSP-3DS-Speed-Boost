@@ -388,7 +388,8 @@ static const u32 code_stack_bits[] = {
 /* A brightened layer shows a palette store on the very next line: the
  * screen is filled with color 1 at half brightness, turned green on line
  * 50 with a 16 bit store and back to red after the last line with a 32
- * bit one. The pixels checked are on lines 10 and 100.
+ * bit one. The pixels checked are on lines 10 and 100. The green pixel
+ * has R=16, G=31, B=16, with green in bits 6..10 (0x87d0).
  *
  *   r4 = 0x04000000, r5 = 0x05000000, r6 = 0x06000000
  *   ldr r0, =0x11111111;  mov r1, #8
@@ -710,7 +711,10 @@ static const u32 code_run_indirect[] = {
 };
 
 /* Code in IWRAM that writes an instruction of itself 2400000 times, for which the
- * dynarecs leave it to the interpreter after a while.
+ * dynarecs leave it to the interpreter after a while. Each STR targets
+ * the prefetched ADD, so it takes effect one iteration later. The initial
+ * ADD adds zero and the last replacement (ADD #1) is never executed.
+ * The sum is 300000 * (0 + ... + 7) - 1 = 8399999.
  *
  *   (copies this to 0x03000000 and jumps to it, with r8 = 0x02000000)
  *   mov r4, #0;  ldr r5, =2400000;  ldr r6, =(add r4, r4, #0)
@@ -723,6 +727,17 @@ static const u32 code_writes_itself[] = {
    0xe2522001, 0x1afffffb, 0xe3a00403, 0xe12fff10, 0xe3a04000, 0xe59f5024,
    0xe59f6024, 0xe2057007, 0xe1877006, 0xe50f7004, 0xe2844000, 0xe2555001,
    0x1afffff9, 0xe5884000, 0xe5888004, 0xeafffffe, 0x00249f00, 0xe2844000,
+};
+
+/* Same loop with a taken branch between STR and ADD. Refilling the
+ * pipeline makes the new instruction visible immediately, even when the
+ * branch goes to the next word. Here the full sum is 8400000. */
+static const u32 code_writes_refill[] = {
+   0xe3a08402, 0xe28f001c, 0xe3a01403, 0xe3a0200f, 0xe4903004, 0xe4813004,
+   0xe2522001, 0x1afffffb, 0xe3a00403, 0xe12fff10, 0xe3a04000, 0xe59f5028,
+   0xe59f6028, 0xe2057007, 0xe1877006, 0xe58f7000, 0xeaffffff, 0xe2844000,
+   0xe2555001, 0x1afffff8, 0xe5884000, 0xe5888004, 0xeafffffe, 0x00249f00,
+   0xe2844000,
 };
 
 /* Block transfers over the end of VRAM, which goes on at 0x06010000 then, and of the
@@ -781,19 +796,20 @@ struct cpu_case
                          3: like 0, without the dynarec;
                          4: like 0, without the interpreter */
    u32 expect[2];
+   int classic;
 };
 
 #define CASE(n, c, f, k, e0, e1) \
-   { n, c, sizeof(c) / sizeof(c[0]), f, 0x10000, k, { e0, e1 } }
+   { n, c, sizeof(c) / sizeof(c[0]), f, 0x10000, k, { e0, e1 }, 0 }
 #define CASE_1M(n, c, f, k, e0, e1) \
-   { n, c, sizeof(c) / sizeof(c[0]), f, 0x100000, k, { e0, e1 } }
+   { n, c, sizeof(c) / sizeof(c[0]), f, 0x100000, k, { e0, e1 }, 0 }
 
 static const struct cpu_case cases[] = {
-  CASE("ARM STR to next instruction", arm_str_next,      4, 0, 1, 2),
-  CASE("ARM STR to second instruction", arm_str_second,  4, 0, 1, 2),
-  CASE("ARM STM to both instructions", arm_stm_next,     4, 0, 1, 2),
-  CASE("Thumb STR to both instructions", thumb_str_next, 4, 0, 1, 2),
-  CASE("Thumb STM to both instructions", thumb_stm_next, 4, 0, 1, 2),
+   CASE("ARM STR to next instruction", arm_str_next,      4, 0, 1, 2),
+   CASE("ARM STR to second instruction", arm_str_second,  4, 0, 1, 2),
+   CASE("ARM STM to both instructions", arm_stm_next,     4, 0, 1, 2),
+   CASE("Thumb STR to both instructions", thumb_str_next, 4, 0, 1, 2),
+   CASE("Thumb STM to both instructions", thumb_stm_next, 4, 0, 1, 2),
    CASE("store to an ignored region", code_store_ignore,  4, 0, 2, 2),
    CASE("indirect branches",          code_indirect,      4, 0, 112, 80),
    CASE("swap on the open bus",       code_swap_open,     4, 0,
@@ -807,6 +823,9 @@ static const struct cpu_case cases[] = {
          0x00010000, 0x00000100),
    CASE_1M("loads from a 1 MiB ROM",  code_small_rom,     4, 0,
          0xea00002e, 0x00010000),
+   { "Classic series extended ROM mirrors", code_small_rom,
+     sizeof(code_small_rom) / sizeof(u32), 4, 0x100000, 0,
+     { 0xea00002e, 0xea00002e }, 1 },
    CASE("video memory stores",        code_video_store,   4, 0,
          0x11223344, 0x11223344),
    CASE("EEPROM region stores",       code_eeprom_store,  4, 0,
@@ -824,7 +843,7 @@ static const struct cpu_case cases[] = {
    CASE("PUSH and POP with an unaligned SP", code_stack_bits, 4, 0,
          0x02000106, 0x020000fa),
    CASE("palette stores under a fade", code_fade,          8, 2,
-         0xfc10, 0x87f0),
+         0xfc10, 0x87d0),
    CASE("block transfers",            code_block,         4, 0,
          0xa8203903, 0x5858e666),
    CASE("block transfers over the end of VRAM and ROM", code_block_ends, 4, 0,
@@ -834,7 +853,7 @@ static const struct cpu_case cases[] = {
    CASE("a sound FIFO that is too fast", code_fast_fifo, 4, 0, 1, 2),
    CASE("block store over code",      code_block_smc,     4, 0, 1, 2),
    CASE("palette block stores under a fade", code_fade_block, 8, 2,
-         0xfc10, 0x87f0),
+         0xfc10, 0x87d0),
    CASE("store that enables an interrupt", code_irq_store, 6, 0, 0, 0),
    CASE("multiplayer mode through RCNT", code_rcnt_multi, 4, 0,
          0x2000, 0x2008),
@@ -852,7 +871,8 @@ static const struct cpu_case cases[] = {
    CASE("the reserved condition",    code_run_reserved, 4, 0, 1, 0),
    CASE("long conditional code",     code_run_long, 4, 0, 1, 0),
    CASE("indirect branches only",     code_run_indirect, 4, 0, 1, 0),
-   CASE("code that writes itself",    code_writes_itself, 120, 0, 0x802c80, 0x02000000),
+   CASE("code that writes itself",    code_writes_itself, 120, 0, 8399999, 0x02000000),
+   CASE("pipeline refill after STR", code_writes_refill, 160, 0, 8400000, 0x02000000),
    CASE("flags over a branch, ARM",   code_flags_arm,   120, 1, 0, 0),
    CASE("flags over a branch, Thumb", code_flags_thumb, 120, 1, 0, 0),
    CASE("flags over a branch and an interrupt, ARM",
@@ -943,6 +963,8 @@ static void write_rom(const struct cpu_case *t)
    /* b 0x080000C0 */
    rom[0] = 0x2E; rom[3] = 0xEA;
    memcpy(rom + 0xA0, "CPUTEST     ZZZZ", 16);
+   if (t->classic)
+      rom[0xAC] = 'F';
    rom[0xB2] = 0x96;
    for (i = 0xA0; i < 0xBD; i++)
       c -= rom[i];

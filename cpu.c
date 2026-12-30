@@ -4067,6 +4067,7 @@ arm_done:
        goto arm_cycles;
 
 arm_branch:
+       pipe_valid = 0;  /* Taken branches refill both pipeline stages. */
        fetch_cycles(arm, 1, true);
        continue;
 
@@ -4517,6 +4518,7 @@ thumb_fetch:
        goto thumb_cycles;
 
 thumb_branch:
+       pipe_valid = 0;  /* Taken branches refill both pipeline stages. */
        fetch_cycles(thumb, 0, true);
        continue;
 

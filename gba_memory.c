@@ -485,6 +485,7 @@ dma_transfer_type dma[4];
 u8 *gamepak_buffers[32];    /* Pointers to malloc'ed blocks */
 u32 gamepak_buffer_count;   /* Value between 1 and 32 */
 u32 gamepak_size;           /* Size of the ROM in bytes */
+static u32 gamepak_mapped_size;  /* Includes any cartridge mirrors. */
 u32 gamepak_file_blocks;    /* Physical payload size in 32KB blocks */
 bool gamepak_mirror_1m;     /* 1MiB Classic NES/Famicom Mini mirror mode */
 bool gamepak_mini_materialized;
@@ -1065,7 +1066,7 @@ u32 function_cc read_eeprom(void)
     case 0x0B:                                                                \
     case 0x0C:                                                                \
       /* gamepak ROM */                                                       \
-      if((address & 0x1FFFFFF) >= gamepak_size)                               \
+      if((address & 0x1FFFFFF) >= gamepak_mapped_size)                        \
         value = unmapped_rom_read##type(address);                             \
       else                                                                    \
       {                                                                       \
@@ -2481,7 +2482,7 @@ const dma_region_type dma_region_map[17] =
   u8 *type##_address_block = dma_segmented_load_##type();                     \
   if(type##_address_block == NULL)                                            \
   {                                                                           \
-    if((type##_ptr & 0x1FFFFFF) >= gamepak_size)                              \
+    if((type##_ptr & 0x1FFFFFF) >= gamepak_mapped_size)                       \
       break;                                                                  \
     type##_address_block = load_gamepak_page(type##_current_region & 0x3FF);  \
   }                                                                           \
@@ -2986,10 +2987,7 @@ static u32 evict_gamepak_page(void)
 
 u8 *load_gamepak_page(u32 physical_index)
 {
-  if (gamepak_mini_materialized && gamepak_file_blocks != 0)
-    return &gamepak_buffers[0][32 * 1024 * (physical_index % gamepak_file_blocks)];
-
-  u32 rom_blocks = gamepak_size >> 15;
+  u32 rom_blocks = gamepak_mapped_size >> 15;
   if (rom_blocks == 0)
     return &gamepak_buffers[0][0];
 
@@ -3468,21 +3466,23 @@ static s32 load_gamepak_raw(const char *name)
     raw_size = (raw_size + 0x7FFF) & ~0x7FFF;
     gamepak_file_blocks = raw_size >> 15;
     gamepak_mirror_1m = (raw_size == 0x00100000);
-    gamepak_size = raw_size;
+    gamepak_size = gamepak_mapped_size = raw_size;
 
-    // 1MiB mirrored mini ROMs (Classic NES / Famicom Mini): keep gamepak_size
-    // at 1MiB so signature scans stay inside gamepak_buffers[0], while mapping
-    // the full 32MiB ROM window (leaving 0x0D000000+ unmapped for EEPROM).
+    /* Keep the physical length for signature scans. Normal 1 MiB images
+     * appear four times. Classic NES and Famicom Mini cartridges use the
+     * extended mirror, with the EEPROM window still left unmapped. */
     if (gamepak_mirror_1m && gamepak_buffer_count > 0 &&
         gamepak_buffer_blocksize >= raw_size)
     {
-      u32 map_blocks = 0x02000000 >> 15;
+      u32 map_blocks;
       u32 phyn;
       u8 *rom = gamepak_buffers[0];
       u32 read_len = (u32)filestream_read(gamepak_file_large, rom, raw_size);
       if (read_len < raw_size)
         memset(rom + read_len, 0xFF, raw_size - read_len);
 
+      gamepak_mapped_size = rom[0xAC] == 'F' ? 0x02000000 : 0x00400000;
+      map_blocks = gamepak_mapped_size >> 15;
       map_null(read, 0x8000000, 0xD000000);
       map_rom_open_bus(map_blocks);
       for (phyn = 0; phyn < map_blocks; phyn++)
@@ -3766,7 +3766,7 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
    eeprom_really_used = 0;
    serial_mode = force_serial;
 
-   gamepak_is_nes_mini = gamepak_mini_materialized ||
+   gamepak_is_nes_mini = (gamepak_mini_materialized && game_code[0] == 'F') ||
                          (memcmp(game_code, "FFMJ", 4) == 0) ||
                          (memcmp(game_code, "FTKJ", 4) == 0) ||
                          (memcmp(game_code, "FTUJ", 4) == 0);
