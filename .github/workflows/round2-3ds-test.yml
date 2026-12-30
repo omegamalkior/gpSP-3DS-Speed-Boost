@@ -35,8 +35,11 @@ jobs:
           git clone -q --depth 1 -b gpsp-round2-3ds-test https://github.com/omegamalkior/RetroArch.git /tmp/ra
           test "$(git -C /tmp/ra rev-parse HEAD)" = 1ce55d7536b94fd0af3d07455e2ad11a1af582ec
         else
-          git clone -q --depth 1 -b mgba-dynarec-3ds-2 https://github.com/omegamalkior/RetroArch.git /tmp/ra
-          test "$(git -C /tmp/ra rev-parse HEAD)" = 654b225600516cb60144f0e9dcd1a72dd350d553
+          if [ ! -f "$DEVKITPRO/portlibs/3ds/lib/libz.a" ]; then
+            dkp-pacman -Sy --noconfirm 3ds-zlib
+          fi
+          git clone -q --depth 1 -b gpsp-3ds-v231-ra https://github.com/omegamalkior/RetroArch-3DS-Icon-Fix-Merged-To-Official.git /tmp/ra
+          test "$(git -C /tmp/ra rev-parse HEAD)" = fe62ac0be1a5926e311c9cfcc314d4927c875ec7
         fi
         git clone -q https://github.com/omegamalkior/gpsp.git /tmp/gpsp
         cd /tmp/gpsp
