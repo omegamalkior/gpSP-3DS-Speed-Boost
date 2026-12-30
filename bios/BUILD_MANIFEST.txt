@@ -1,0 +1,23 @@
+# open_gba_bios.bin Reproducible Build Manifest (v2.3.1)
+
+- Output file: `bios/open_gba_bios.bin` (16,384 bytes / 0x4000, zero-padded via `objcopy --pad-to 0x4000`)
+- SHA-256: `0d227865a6d3f2a17e983560245ddab6f3114a003c0d25c328cfc098a11a5f2a`
+- Toolchain: `arm-none-eabi-gcc (devkitARM) 16.1.0`
+- Linker script: `.init` at `0x00000000` (`ENTRY(_start)`), followed by `.text`, `.rodata`, `.data`, `.bss`
+- Object order:
+  1. `core.s`
+  2. `divide.s`
+  3. `reset.s`
+  4. `helper.arm.c` (compiled with `-marm`)
+  5. `logo.c` (compiled with `-mthumb`)
+  6. `logo_data.c` (compiled with `-mthumb`)
+  7. `softwareinterrupts.c` (compiled with `-mthumb`)
+- Assembler flags: `-mcpu=arm7tdmi -mthumb-interwork`
+- C flags (`*.c` Thumb): `-Wall -O2 -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -mcpu=arm7tdmi -mtune=arm7tdmi -fomit-frame-pointer -ffast-math -std=c99 -mthumb -mthumb-interwork`
+- C flags (`*.arm.c` ARM): same with `-marm` instead of `-mthumb`
+- Linker flags: `-mcpu=arm7tdmi -mthumb-interwork -nostdlib -Wl,-T,bios.ld`
+- Verified invariants:
+  - `swi_vector` (`core.s`): `< 0x2B` bounds check, System mode `0x1F`, saves/restores `{r2, r3, lr}` so non-Div SWIs preserve caller `r3`
+  - `swi_Div` / `swi_DivARM` (`divide.s:73`): `str accumulator, [sp, #4]` writes `|quotient|` to returned `r3`
+  - `swi_IntrWait` / `swi_VBlankIntrWait` (`core.s`): pure ARM (preserves `r4`+), tests `BIOS_IF` (`[r12, #-8]`) before writing `HALTCNT=0` so `IntrWait(0, mask)` returns with 0 halts when already pending
+  - `reset_vector` (`core.s`): clears `IE=0` and `IME=0` before `bl init` and keeps IRQs disabled across `DrawLogo` so games entering `reset_vector` with `IE != 0` never vector through zeroed `[0x03FFFFFC]` into an infinite reset loop

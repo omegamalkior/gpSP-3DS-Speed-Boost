@@ -242,31 +242,34 @@ void sound_frequency_changed(void)
 
 static cpu_alert_type trigger_timer(u32 timer_number, u32 value)
 {
+   u32 old_status = timer[timer_number].status;
+   u32 old_prescale = timer[timer_number].prescale;
+
    if (value & 0x80)
    {
-      bool was_inactive = (timer[timer_number].status == TIMER_INACTIVE);
-      u32 old_prescale = timer[timer_number].prescale;
+      bool was_inactive = (old_status == TIMER_INACTIVE);
       u32 prescale = prescale_table[value & 0x03];
+      u32 new_status = (timer_number != 0 && ((value >> 2) & 0x01))
+                         ? TIMER_CASCADE : TIMER_PRESCALE;
       u32 timer_reload = timer[timer_number].reload;
 
-      if((value >> 2) & 0x01)
-         timer[timer_number].status = TIMER_CASCADE;
-      else
-         timer[timer_number].status = TIMER_PRESCALE;
-
-      timer[timer_number].prescale = prescale;
-      timer[timer_number].irq = ((value >> 6) & 0x1);
-
-      if(was_inactive)
+      if (was_inactive)
       {
+         timer[timer_number].status = new_status;
+         timer[timer_number].prescale = prescale;
+         timer[timer_number].irq = ((value >> 6) & 0x1);
+
          write_ioreg(REG_TMXD(timer_number), (u32)(-timer_reload));
-         timer[timer_number].count = timer_reload << prescale;
+         timer[timer_number].count = (new_status == TIMER_CASCADE)
+            ? (s32)timer_reload
+            : (s32)(timer_reload << prescale);
 
-         if(timer[timer_number].status == TIMER_PRESCALE &&
-            timer[timer_number].count < execute_cycles)
-            execute_cycles = timer[timer_number].count;
+         if (new_status == TIMER_PRESCALE &&
+             timer[timer_number].count > 0 &&
+             (u32)timer[timer_number].count < execute_cycles)
+            execute_cycles = (u32)timer[timer_number].count;
 
-         if(timer_number < 2)
+         if (timer_number < 2)
          {
             u32 buffer_adjust =
                (u32)(((u64)(cpu_ticks - gbc_sound_last_cpu_ticks) *
@@ -279,38 +282,108 @@ static cpu_alert_type trigger_timer(u32 timer_number, u32 value)
       }
       else
       {
-         if(prescale != old_prescale && timer[timer_number].status == TIMER_PRESCALE)
+         s32 rem_ticks = (old_status == TIMER_CASCADE)
+            ? timer[timer_number].count
+            : (timer[timer_number].count >> old_prescale);
+         if (old_status == TIMER_PRESCALE &&
+             timer[timer_number].count > 0 && rem_ticks == 0)
+            rem_ticks = 1;
+
+         timer[timer_number].status = new_status;
+         timer[timer_number].prescale = prescale;
+         timer[timer_number].irq = ((value >> 6) & 0x1);
+
+         if (new_status == TIMER_CASCADE)
          {
-            s32 rem_ticks = timer[timer_number].count >> old_prescale;
-            if(rem_ticks <= 0) rem_ticks = 1;
-            timer[timer_number].count = rem_ticks << prescale;
-            if(timer[timer_number].count < execute_cycles)
-               execute_cycles = timer[timer_number].count;
+            if (old_status != TIMER_CASCADE)
+               timer[timer_number].count = rem_ticks;
          }
-         if(timer_number < 2)
+         else
+         {
+            if (old_status != TIMER_PRESCALE || prescale != old_prescale)
+               timer[timer_number].count = rem_ticks << prescale;
+            if (timer[timer_number].count > 0 &&
+                (u32)timer[timer_number].count < execute_cycles)
+               execute_cycles = (u32)timer[timer_number].count;
+         }
+         if (timer_number < 2)
             sound_update_frequency_step(timer_number);
       }
    }
    else
    {
+      if (old_status == TIMER_PRESCALE)
+         write_ioreg(REG_TMXD(timer_number), -(timer[timer_number].count >> old_prescale));
+      else if (old_status == TIMER_CASCADE)
+         write_ioreg(REG_TMXD(timer_number), -timer[timer_number].count);
       timer[timer_number].status = TIMER_INACTIVE;
    }
    write_ioreg(REG_TMXCNT(timer_number), value);
    if ((value & 0x80) && timer[timer_number].status == TIMER_PRESCALE &&
-       (u32)timer[timer_number].count <= 4)
+       timer[timer_number].count <= 4)
    {
       u32 step = timer[timer_number].reload << timer[timer_number].prescale;
-      if((timer_number != 3) && (timer[timer_number + 1].status == TIMER_CASCADE))
+      u32 eff_step = step ? step : 1;
+      u32 ticks = (timer[timer_number].count <= 0)
+         ? (((u32)(-timer[timer_number].count) / eff_step) + 1)
+         : 1;
+      irq_type irq_flags = timer[timer_number].irq ? (IRQ_TIMER0 << timer_number) : IRQ_NONE;
+      u32 cascade_ticks = ticks;
+      u32 next;
+
+      if (timer_number < 2)
       {
-         timer[timer_number + 1].count--;
-         write_ioreg(REG_TMXD(timer_number + 1), -timer[timer_number + 1].count);
+         u32 s_ticks = MIN(ticks, 512U);
+         u32 st;
+         for (st = 0; st < s_ticks; st++)
+         {
+            if (timer[timer_number].direct_sound_channels & 0x01)
+               sound_timer(timer[timer_number].frequency_step, 0);
+            if (timer[timer_number].direct_sound_channels & 0x02)
+               sound_timer(timer[timer_number].frequency_step, 1);
+         }
       }
-      timer[timer_number].count += (s32)(step ? step : 1);
+
+      timer[timer_number].count += (s32)(ticks * eff_step);
       write_ioreg(REG_TMXD(timer_number), -(timer[timer_number].count >> timer[timer_number].prescale));
-      if(timer[timer_number].count < execute_cycles)
-         execute_cycles = timer[timer_number].count;
-      if(timer[timer_number].irq)
-         return flag_interrupt(IRQ_TIMER0 << timer_number);
+      if (timer[timer_number].count > 0 &&
+          (u32)timer[timer_number].count < execute_cycles)
+         execute_cycles = (u32)timer[timer_number].count;
+
+      for (next = timer_number + 1; next < 4 && cascade_ticks; next++)
+      {
+         if (timer[next].status != TIMER_CASCADE)
+            break;
+         timer[next].count -= (s32)cascade_ticks;
+         if (timer[next].count <= 0)
+         {
+            u32 nstep = timer[next].reload ? timer[next].reload : 1;
+            u32 nticks = ((u32)(-timer[next].count) / nstep) + 1;
+            if (timer[next].irq)
+               irq_flags |= (IRQ_TIMER0 << next);
+            if (next < 2)
+            {
+               u32 s_ticks = MIN(nticks, 512U);
+               u32 st;
+               for (st = 0; st < s_ticks; st++)
+               {
+                  if (timer[next].direct_sound_channels & 0x01)
+                     sound_timer(timer[next].frequency_step, 0);
+                  if (timer[next].direct_sound_channels & 0x02)
+                     sound_timer(timer[next].frequency_step, 1);
+               }
+            }
+            timer[next].count += (s32)(nticks * nstep);
+            cascade_ticks = nticks;
+         }
+         else
+         {
+            cascade_ticks = 0;
+         }
+         write_ioreg(REG_TMXD(next), -timer[next].count);
+      }
+      if (irq_flags)
+         return flag_interrupt(irq_flags);
    }
    return CPU_ALERT_NONE;
 }
@@ -2059,7 +2132,7 @@ void function_cc write_gpio(u32 address, u32 value) {
 /* Capture pre-write opcodes for the ARM7TDMI 3-stage pipeline (decode +
    fetch slots ahead of the currently executing instruction) when self-
    modifying code in RAM/VRAM overwrites its own immediate prefetch window. */
-static inline void capture_prefetch_before_write(u32 address)
+static inline void capture_prefetch_before_write(u32 address, u32 width_bits)
 {
 #ifdef HAVE_DYNAREC
   if (dynarec_enable && (reg[REG_PC] >> 24) != 0x06)
@@ -2069,19 +2142,25 @@ static inline void capture_prefetch_before_write(u32 address)
   u32 step = is_thumb ? 2 : 4;
   u32 p0 = reg[REG_PC] & ~(step - 1);
   u32 p1 = p0 + step;
-  u32 a_masked = address & ~(step - 1);
-  if (a_masked == p0 || a_masked == p1)
+  u32 bytes = width_bits >> 3;
+  u32 w_start = address & ~(bytes - 1);
+  u32 w_end = w_start + bytes;
+  u32 idx;
+  for (idx = 0; idx < 2; idx++)
   {
-    u32 idx = (a_masked == p1) ? 1 : 0;
-    if (!(pipe_valid & (1u << idx)))
+    u32 p = idx ? p1 : p0;
+    if (w_start < p + step && w_end > p)
     {
-      u8 *blk = memory_map_read[a_masked >> 15];
-      if (blk)
+      if (!(pipe_valid & (1u << idx)))
       {
-        pipe_pc[idx] = a_masked;
-        pipe_op[idx] = is_thumb ? (u32)readaddress16(blk, a_masked & 0x7FFF)
-                                : readaddress32(blk, a_masked & 0x7FFF);
-        pipe_valid |= (1u << idx);
+        u8 *blk = memory_map_read[p >> 15];
+        if (blk)
+        {
+          pipe_pc[idx] = p;
+          pipe_op[idx] = is_thumb ? (u32)readaddress16(blk, p & 0x7FFF)
+                                  : readaddress32(blk, p & 0x7FFF);
+          pipe_valid |= (1u << idx);
+        }
       }
     }
   }
@@ -2092,13 +2171,13 @@ static inline void capture_prefetch_before_write(u32 address)
   {                                                                           \
     case 0x02:                                                                \
       /* external work RAM */                                                 \
-      capture_prefetch_before_write(address);                                 \
+      capture_prefetch_before_write(address, type);                           \
       address##type(ewram, (address & 0x3FFFF)) = eswap##type(value);         \
       break;                                                                  \
                                                                               \
     case 0x03:                                                                \
       /* internal work RAM */                                                 \
-      capture_prefetch_before_write(address);                                 \
+      capture_prefetch_before_write(address, type);                           \
       address##type(iwram, (address & 0x7FFF) + 0x8000) = eswap##type(value); \
       break;                                                                  \
                                                                               \
@@ -2115,7 +2194,7 @@ static inline void capture_prefetch_before_write(u32 address)
       /* VRAM. A byte lands on both halves of a BG halfword and is ignored  \
          in OBJ memory, which starts at 0x14000 in the bitmap modes and at  \
          0x10000 otherwise. */                                               \
-      capture_prefetch_before_write(address);                                 \
+      capture_prefetch_before_write(address, type);                           \
       address &= 0x1FFFF;                                                     \
       if(type == 8 && address >=                                              \
          (((read_ioreg(REG_DISPCNT) & 0x07) >= 3) ? 0x14000u : 0x10000u))     \
@@ -2790,11 +2869,10 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
   if (dmach->irq)
     ret |= flag_interrupt(IRQ_DMA0 << dma_chan);
 
-  // Sound FIFO (DMA_START_SPECIAL) DMAs latch the last transferred word on
-  // the external bus for unmapped upper open-bus reads (>= 0x10000000),
-  // cleared on consumption and at every frame boundary (vcount == 228) so
-  // savestates and normal low-region open-bus reads remain deterministic.
-  if (orig_start == DMA_START_SPECIAL)
+  // Sound FIFO (DMA1/DMA2 DMA_START_SPECIAL) DMAs latch the last transferred
+  // word on the external bus for unmapped upper open-bus reads (>= 0x10000000),
+  // cleared on consumption and at every frame boundary (vcount == 228).
+  if ((dma_chan == 1 || dma_chan == 2) && orig_start == DMA_START_SPECIAL)
     dma_bus_valid = 1;
   if (usedcycles)
     *usedcycles += dmach->length * (
@@ -3155,8 +3233,22 @@ bool memory_read_savestate(const u8 *src)
     bson_read_int32_array(bakdoc, "rtc-data-words", rtc_data_array, 2)))
     return false;
 
+  /* Optional mid-frame DMA open-bus & pipeline prefetch fields for
+   * forward-compatibility with v2.1/v2.2/v2.3 savestates. */
   dma_bus_valid = 0;
+  {
+    u32 dbv = 0;
+    if (bson_read_int32(memdoc, "dma-bus-valid", &dbv))
+      dma_bus_valid = (dbv != 0) ? 1 : 0;
+  }
   pipe_valid = 0;
+  {
+    u32 pv = 0;
+    if (bson_read_int32(memdoc, "pipe-valid", &pv) &&
+        bson_read_int32_array(memdoc, "pipe-pc", pipe_pc, 2) &&
+        bson_read_int32_array(memdoc, "pipe-op", pipe_op, 2))
+      pipe_valid = pv & 3u;
+  }
 
   /* rtc-base-time is optional for forward-compat with states written
    * before deterministic RTC; if absent, keep whatever load_gamepak
@@ -3252,6 +3344,16 @@ unsigned memory_write_savestate(u8 *dst)
   bson_write_bytes(dst, "palram", palette_ram, sizeof(palette_ram));
   bson_write_bytes(dst, "ioregs", io_registers, sizeof(io_registers));
   bson_write_int32(dst, "dma-bus", dma_bus_val);
+  if (dma_bus_valid)
+  {
+    bson_write_int32(dst, "dma-bus-valid", dma_bus_valid);
+  }
+  if (pipe_valid)
+  {
+    bson_write_int32(dst, "pipe-valid", pipe_valid);
+    bson_write_int32array(dst, "pipe-pc", pipe_pc, 2);
+    bson_write_int32array(dst, "pipe-op", pipe_op, 2);
+  }
   bson_finish_document(dst, wbptr);
 
   bson_start_document(dst, "backup", wbptr);

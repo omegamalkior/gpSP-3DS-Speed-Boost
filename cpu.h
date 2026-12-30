@@ -108,6 +108,13 @@ typedef enum
      cleared by the renderer. Takes four slots. */
   PAL_UPDATED       = 48,
 
+  /* Live byte offset bounds [min, max) of translated RAM code (max==0: none),
+     read by ARM32 block_tag_check to fast-skip stack/data stores. */
+  REG_IWRAM_CODE_MAX = 56,
+  REG_EWRAM_CODE_MAX = 57,
+  REG_IWRAM_CODE_MIN = 58,
+  REG_EWRAM_CODE_MIN = 59,
+
   REG_MAX           = 64
 } ext_reg_numbers;
 

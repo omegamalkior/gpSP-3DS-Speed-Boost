@@ -43,6 +43,10 @@ _##symbol:
 #define OAM_UPDATED       (25 * 4)
 #define REG_SAVE          (26 * 4)
 #define PAL_UPDATED       (48 * 4)
+#define IWRAM_CODE_MAX    (56 * 4)
+#define EWRAM_CODE_MAX    (57 * 4)
+#define IWRAM_CODE_MIN    (58 * 4)
+#define EWRAM_CODE_MIN    (59 * 4)
 
 #define CPU_ALERT_HALT    (1 << 0)
 #define CPU_ALERT_SMC     (1 << 1)
@@ -633,26 +637,38 @@ block_store_palette:
   restore_flags()
   add pc, lr, #4
 
-#define block_tag_check(tag_off, slow)                                       ;\
+#define block_tag_check_and_return(tag_off, code_min_off, code_max_off, base_off, slow) ;\
+  ldr r2, [reg_base, #(code_max_off)]     /* 0 if no code, else end off    */;\
+  cmp r1, r2                              /* start_off < code_max?         */;\
+  blo 82f                                 /* rare: check tag range         */;\
+84:                                                                          ;\
+  block_return(base_off)                  /* fall-through on fast path     */;\
+82:                                                                          ;\
+  ldr r2, [lr, #8]                        /* reload meta                   */;\
+  mov r2, r2, lsr #24                     /* word count                    */;\
+  add r2, r1, r2, lsl #2                  /* offset past block             */;\
   stmdb sp!, {r3}                                                            ;\
+  ldr r3, [reg_base, #(code_min_off)]     /* lowest code offset            */;\
+  cmp r2, r3                              /* entire store below RAM code?  */;\
+  bls 87f                                                                    ;\
   add r2, r2, reg_base                                                       ;\
   add r2, r2, #(tag_off)                                                     ;\
-82:                                                                          ;\
+  add r1, r1, reg_base                                                       ;\
+  add r1, r1, #(tag_off)                                                     ;\
+88:                                                                          ;\
   ldr r3, [r2, #-4]!                      /* check every stored word for SMC */;\
   cmp r3, #0                                                                 ;\
   bne 83f                                                                    ;\
-  sub r3, r2, reg_base                                                       ;\
-  sub r3, r3, #(tag_off)                                                     ;\
-  cmp r3, r1                                                                 ;\
-  bhi 82b                                                                    ;\
+  cmp r2, r1                                                                 ;\
+  bhi 88b                                                                    ;\
+  sub r1, r1, reg_base                                                       ;\
+  sub r1, r1, #(tag_off)                                                     ;\
+87:                                                                          ;\
   ldmia sp!, {r3}                                                            ;\
-  b 84f                                                                      ;\
+  b 84b                                                                      ;\
 83:                                                                          ;\
   ldmia sp!, {r3}                                                            ;\
   b slow                                                                     ;\
-84:                                                                          ;\
-
-#define block_tag_none(tag_off, slow)
 
 #define block_store_builder(name, tag_check, safe)                           ;\
 defsymbl(name)                                                               ;\
@@ -660,14 +676,12 @@ defsymbl(name)                                                               ;\
   cmp r1, #0x03                                                              ;\
   bne 1f                                                                     ;\
   block_range(15, 0x8000, 9f)                                                ;\
-  tag_check(IWRAM_OFF, 9f)                                                   ;\
-  block_return(IWRAM_OFF+0x8000)                                             ;\
+  tag_check(IWRAM_OFF, IWRAM_CODE_MIN, IWRAM_CODE_MAX, (IWRAM_OFF+0x8000), 9f) ;\
 1:                                                                           ;\
   cmp r1, #0x02                                                              ;\
   bne 2f                                                                     ;\
   block_range(18, 0x40000, 9f)                                               ;\
-  tag_check((EWRAM_OFF+0x40000), 9f)                                         ;\
-  block_return(EWRAM_OFF)                                                    ;\
+  tag_check((EWRAM_OFF+0x40000), EWRAM_CODE_MIN, EWRAM_CODE_MAX, EWRAM_OFF, 9f) ;\
 2:                                                                           ;\
   cmp r1, #0x06                                                              ;\
   bne 3f                                                                     ;\
@@ -690,7 +704,7 @@ defsymbl(name)                                                               ;\
   mov r2, safe                                                               ;\
   call_c_function(arm_block_store_slow)   /* r0 = address past the words   */;\
 
-block_store_builder(arm_block_store, block_tag_check, #0)
+block_store_builder(arm_block_store, block_tag_check_and_return, #0)
   tst r0, #1                              @ earlier word hit SMC + flushed RAM
   bne 85f
   ldr r1, [reg_base, #REG_SAVE]           @ r1 = the last word, r0 = address
@@ -707,9 +721,15 @@ block_store_builder(arm_block_store, block_tag_check, #0)
   b resume_pc                             @ recompile after RAM cache flush
 .size arm_block_store, .-arm_block_store
 
-block_store_builder(arm_block_store_safe, block_tag_none, #1)
+block_store_builder(arm_block_store_safe, block_tag_check_and_return, #1)
+  tst r0, #1                              @ word hit SMC + flushed RAM
+  bne 86f
   restore_flags()
   add pc, lr, #4
+86:
+  ldr r0, [lr]                            @ load PC (next instruction)
+  str r0, [reg_base, #REG_PC]             @ write out PC
+  b resume_pc                             @ recompile after RAM cache flush
 .size arm_block_store_safe, .-arm_block_store_safe
 
 

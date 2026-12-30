@@ -42,15 +42,15 @@ reset_vector: @This isn't required if not booting from bios
 	mov     r0, #0xDF
 	msr     cpsr_cf, r0
 	
-	@Disable Interrupts IME=0
+	@Disable Interrupts (IME=0, IE=0) so DrawLogo never vectors through zeroed [0x03FFFFFC]
 	mov     r3, #0x04000000
-	strb    r3, [r3,#0x208]
+	mov     r2, #0
+	add     r1, r3, #0x200
+	strh    r2, [r1,#0]
+	strh    r2, [r1,#8]
 	
 	@Setup stacks
 	bl      init
-	
-	mov r2, #1
-	strb    r2, [r3,#0x208]
 	
 	ldr   r0, =DrawLogo
 	ldr   lr, =swi_SoftReset
@@ -194,7 +194,7 @@ swi_IntrWait:
 	mov r12, #0x04000000
 	add r3, r12, #0x200
 	cmp r0, #0
-	beq 1f
+	beq 2f
 	mov r2, #0
 	strh r2, [r3, #8]
 	ldrh r2, [r12, #-8]
@@ -205,6 +205,8 @@ swi_IntrWait:
 1:
 	mov r2, #0
 	strb r2, [r12, #0x301]
+2:
+	mov r2, #0
 	strh r2, [r3, #8]
 	ldrh r2, [r12, #-8]
 	ands r0, r2, r1

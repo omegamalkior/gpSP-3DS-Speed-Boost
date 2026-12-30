@@ -1284,6 +1284,7 @@ u32 arm_block_store_slow(u32 address, u32 meta, u32 safe)
   u32 i;
   u32 count = meta >> 24;
   bool hit_smc = false;
+  address &= ~3U;
   for(i = 0; i < 15; i++)
   {
     if((meta >> i) & 0x01)
@@ -1295,7 +1296,7 @@ u32 arm_block_store_slow(u32 address, u32 meta, u32 safe)
         {
           write_memory32(address, reg[i]);
           flush_translation_cache_ram();
-          return address | 1;
+          return address | 1U;
         }
         reg[REG_SAVE] = reg[i];
         break;
@@ -1315,7 +1316,10 @@ u32 arm_block_store_slow(u32 address, u32 meta, u32 safe)
     }
   }
   if (hit_smc)
+  {
     flush_translation_cache_ram();
+    return address | 1U;
+  }
   return address;
 }
 

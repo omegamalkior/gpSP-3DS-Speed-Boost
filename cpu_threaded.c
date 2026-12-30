@@ -3186,11 +3186,25 @@ block_exit_type block_exits[MAX_EXITS];
 #define update_pc_limits()                                                    \
 if (ram_region) {                                                             \
   if (pc >= 0x3000000) {                                                      \
-    iwram_code_min = MIN(pc & 0x7FFF, iwram_code_min);                        \
-    iwram_code_max = MAX(pc & 0x7FFF, iwram_code_max);                        \
+    u32 off = pc & 0x7FFF;                                                    \
+    u32 start = off & ~3U;                                                    \
+    u32 end = (off + 4) & ~3U;                                                \
+    iwram_code_min = MIN(off, iwram_code_min);                                \
+    iwram_code_max = MAX(off, iwram_code_max);                                \
+    if (start < reg[REG_IWRAM_CODE_MIN])                                      \
+      reg[REG_IWRAM_CODE_MIN] = start;                                        \
+    if (end > reg[REG_IWRAM_CODE_MAX])                                        \
+      reg[REG_IWRAM_CODE_MAX] = end;                                          \
   } else {                                                                    \
-    ewram_code_min = MIN(pc & 0x3FFFF, ewram_code_min);                       \
-    ewram_code_max = MAX(pc & 0x3FFFF, ewram_code_max);                       \
+    u32 off = pc & 0x3FFFF;                                                   \
+    u32 start = off & ~3U;                                                    \
+    u32 end = (off + 4) & ~3U;                                                \
+    ewram_code_min = MIN(off, ewram_code_min);                                \
+    ewram_code_max = MAX(off, ewram_code_max);                                \
+    if (start < reg[REG_EWRAM_CODE_MIN])                                      \
+      reg[REG_EWRAM_CODE_MIN] = start;                                        \
+    if (end > reg[REG_EWRAM_CODE_MAX])                                        \
+      reg[REG_EWRAM_CODE_MAX] = end;                                          \
   }                                                                           \
 }                                                                             \
 
@@ -3569,6 +3583,10 @@ void flush_translation_cache_ram(void)
   iwram_code_max =  0U;
   ewram_code_min = ~0U;
   ewram_code_max =  0U;
+  reg[REG_IWRAM_CODE_MIN] = ~0U;
+  reg[REG_IWRAM_CODE_MAX] =  0U;
+  reg[REG_EWRAM_CODE_MIN] = ~0U;
+  reg[REG_EWRAM_CODE_MAX] =  0U;
   ram_block_tag = INITIAL_TOP_TAG;
 }
 
@@ -3598,6 +3616,10 @@ void init_dynarec_caches(void)
   ewram_code_max = 0x40000;
   iwram_code_min = 0;
   iwram_code_max = 0x8000;
+  reg[REG_IWRAM_CODE_MIN] = ~0U;
+  reg[REG_IWRAM_CODE_MAX] =  0U;
+  reg[REG_EWRAM_CODE_MIN] = ~0U;
+  reg[REG_EWRAM_CODE_MAX] =  0U;
 }
 
 void flush_dynarec_caches(void)
@@ -3608,6 +3630,10 @@ void flush_dynarec_caches(void)
   ewram_code_max = 0x40000;
   iwram_code_min = 0;
   iwram_code_max = 0x8000;
+  reg[REG_IWRAM_CODE_MIN] = ~0U;
+  reg[REG_IWRAM_CODE_MAX] =  0U;
+  reg[REG_EWRAM_CODE_MIN] = ~0U;
+  reg[REG_EWRAM_CODE_MAX] =  0U;
   flush_translation_cache_ram();
 }
 
