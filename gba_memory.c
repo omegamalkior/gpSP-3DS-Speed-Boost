@@ -240,30 +240,31 @@ void sound_frequency_changed(void)
      (gbc_sound_buffer_index + buffer_adjust) % BUFFER_SIZE;                  \
   }                                                                           \
 
-static void trigger_timer(u32 timer_number, u32 value)
+static cpu_alert_type trigger_timer(u32 timer_number, u32 value)
 {
    if (value & 0x80)
    {
-      if(timer[timer_number].status == TIMER_INACTIVE)
+      bool was_inactive = (timer[timer_number].status == TIMER_INACTIVE);
+      u32 old_prescale = timer[timer_number].prescale;
+      u32 prescale = prescale_table[value & 0x03];
+      u32 timer_reload = timer[timer_number].reload;
+
+      if((value >> 2) & 0x01)
+         timer[timer_number].status = TIMER_CASCADE;
+      else
+         timer[timer_number].status = TIMER_PRESCALE;
+
+      timer[timer_number].prescale = prescale;
+      timer[timer_number].irq = ((value >> 6) & 0x1);
+
+      if(was_inactive)
       {
-         u32 prescale = prescale_table[value & 0x03];
-         u32 timer_reload = timer[timer_number].reload;
-
-         if((value >> 2) & 0x01)
-            timer[timer_number].status = TIMER_CASCADE;
-         else
-            timer[timer_number].status = TIMER_PRESCALE;
-
-         timer[timer_number].prescale = prescale;
-         timer[timer_number].irq = ((value >> 6) & 0x1);
-
          write_ioreg(REG_TMXD(timer_number), (u32)(-timer_reload));
+         timer[timer_number].count = timer_reload << prescale;
 
-         timer_reload <<= prescale;
-         timer[timer_number].count = timer_reload;
-
-         if(timer_reload < execute_cycles)
-            execute_cycles = timer_reload;
+         if(timer[timer_number].status == TIMER_PRESCALE &&
+            timer[timer_number].count < execute_cycles)
+            execute_cycles = timer[timer_number].count;
 
          if(timer_number < 2)
          {
@@ -276,15 +277,42 @@ static void trigger_timer(u32 timer_number, u32 value)
             adjust_sound_buffer(timer_number, 1);
          }
       }
+      else
+      {
+         if(prescale != old_prescale && timer[timer_number].status == TIMER_PRESCALE)
+         {
+            s32 rem_ticks = timer[timer_number].count >> old_prescale;
+            if(rem_ticks <= 0) rem_ticks = 1;
+            timer[timer_number].count = rem_ticks << prescale;
+            if(timer[timer_number].count < execute_cycles)
+               execute_cycles = timer[timer_number].count;
+         }
+         if(timer_number < 2)
+            sound_update_frequency_step(timer_number);
+      }
    }
    else
    {
-      if(timer[timer_number].status != TIMER_INACTIVE)
-      {
-         timer[timer_number].status = TIMER_INACTIVE;
-      }
+      timer[timer_number].status = TIMER_INACTIVE;
    }
    write_ioreg(REG_TMXCNT(timer_number), value);
+   if ((value & 0x80) && timer[timer_number].status == TIMER_PRESCALE &&
+       (u32)timer[timer_number].count <= 4)
+   {
+      u32 step = timer[timer_number].reload << timer[timer_number].prescale;
+      if((timer_number != 3) && (timer[timer_number + 1].status == TIMER_CASCADE))
+      {
+         timer[timer_number + 1].count--;
+         write_ioreg(REG_TMXD(timer_number + 1), -timer[timer_number + 1].count);
+      }
+      timer[timer_number].count += (s32)(step ? step : 1);
+      write_ioreg(REG_TMXD(timer_number), -(timer[timer_number].count >> timer[timer_number].prescale));
+      if(timer[timer_number].count < execute_cycles)
+         execute_cycles = timer[timer_number].count;
+      if(timer[timer_number].irq)
+         return flag_interrupt(IRQ_TIMER0 << timer_number);
+   }
+   return CPU_ALERT_NONE;
 }
 
 bool is_known_game = false;
@@ -361,6 +389,10 @@ u8 bios_rom[1024 * 16];
 u8 gamepak_backup[1024 * 128];
 
 u32 dma_bus_val;
+u32 dma_bus_valid = 0;
+u32 pipe_valid = 0;
+u32 pipe_pc[2] = {0, 0};
+u32 pipe_op[2] = {0, 0};
 dma_transfer_type dma[4];
 
 // ROM memory is allocated in blocks of 1MB to better map the native block
@@ -373,6 +405,7 @@ u32 gamepak_size;           /* Size of the ROM in bytes */
 u32 gamepak_file_blocks;    /* Physical payload size in 32KB blocks */
 bool gamepak_mirror_1m;     /* 1MiB Classic NES/Famicom Mini mirror mode */
 bool gamepak_mini_materialized;
+bool gamepak_is_nes_mini;
 bool gamepak_header_nonstandard;
 // We allocate in 1MB chunks.
 const unsigned gamepak_buffer_blocksize = 1024*1024;
@@ -639,6 +672,12 @@ void function_cc write_eeprom(u32 unused_address, u32 value)
    ((((a) >> 24) == 0x00) && ((a) >= 0x4000)))
 
 #define read_open8()                                                          \
+  if(dma_bus_valid && address >= 0x10000000)                                  \
+  {                                                                           \
+    dma_bus_valid = 0;                                                        \
+    value = (u8)(dma_bus_val >> ((address & 0x03) << 3));                     \
+  }                                                                           \
+  else                                                                        \
   {                                                                           \
     u32 fetch_addr;                                                           \
     if(!(reg[REG_CPSR] & 0x20))                                               \
@@ -652,6 +691,12 @@ void function_cc write_eeprom(u32 unused_address, u32 value)
   }                                                                           \
 
 #define read_open16()                                                         \
+  if(dma_bus_valid && address >= 0x10000000)                                  \
+  {                                                                           \
+    dma_bus_valid = 0;                                                        \
+    value = (u16)(dma_bus_val >> ((address & 0x02) << 3));                    \
+  }                                                                           \
+  else                                                                        \
   {                                                                           \
     u32 fetch_addr;                                                           \
     if(!(reg[REG_CPSR] & 0x20))                                               \
@@ -665,7 +710,12 @@ void function_cc write_eeprom(u32 unused_address, u32 value)
   }                                                                           \
 
 #define read_open32()                                                         \
-  if(!(reg[REG_CPSR] & 0x20))                                                 \
+  if(dma_bus_valid && address >= 0x10000000)                                  \
+  {                                                                           \
+    dma_bus_valid = 0;                                                        \
+    value = dma_bus_val;                                                      \
+  }                                                                           \
+  else if(!(reg[REG_CPSR] & 0x20))                                            \
   {                                                                           \
     u32 fetch_addr = reg[REG_PC] + 8;                                         \
     if(fetch_is_open_bus(fetch_addr))                                         \
@@ -1179,10 +1229,10 @@ cpu_alert_type function_cc write_io_register16(u32 address, u32 value)
     case REG_TM3D: count_timer(3); break;
 
     /* Timer control register (0..3)*/
-    case REG_TM0CNT: trigger_timer(0, value); break;
-    case REG_TM1CNT: trigger_timer(1, value); break;
-    case REG_TM2CNT: trigger_timer(2, value); break;
-    case REG_TM3CNT: trigger_timer(3, value); break;
+    case REG_TM0CNT: return trigger_timer(0, value);
+    case REG_TM1CNT: return trigger_timer(1, value);
+    case REG_TM2CNT: return trigger_timer(2, value);
+    case REG_TM3CNT: return trigger_timer(3, value);
 
     // Serial port registers
     case REG_SIOCNT:
@@ -2006,16 +2056,49 @@ void function_cc write_gpio(u32 address, u32 value) {
 
 #define write_gpio32()                                                        \
 
+/* Capture pre-write opcodes for the ARM7TDMI 3-stage pipeline (decode +
+   fetch slots ahead of the currently executing instruction) when self-
+   modifying code in RAM/VRAM overwrites its own immediate prefetch window. */
+static inline void capture_prefetch_before_write(u32 address)
+{
+#ifdef HAVE_DYNAREC
+  if (dynarec_enable && (reg[REG_PC] >> 24) != 0x06)
+    return;
+#endif
+  u32 is_thumb = (reg[REG_CPSR] & 0x20) != 0;
+  u32 step = is_thumb ? 2 : 4;
+  u32 p0 = reg[REG_PC] & ~(step - 1);
+  u32 p1 = p0 + step;
+  u32 a_masked = address & ~(step - 1);
+  if (a_masked == p0 || a_masked == p1)
+  {
+    u32 idx = (a_masked == p1) ? 1 : 0;
+    if (!(pipe_valid & (1u << idx)))
+    {
+      u8 *blk = memory_map_read[a_masked >> 15];
+      if (blk)
+      {
+        pipe_pc[idx] = a_masked;
+        pipe_op[idx] = is_thumb ? (u32)readaddress16(blk, a_masked & 0x7FFF)
+                                : readaddress32(blk, a_masked & 0x7FFF);
+        pipe_valid |= (1u << idx);
+      }
+    }
+  }
+}
+
 #define write_memory(type)                                                    \
   switch(address >> 24)                                                       \
   {                                                                           \
     case 0x02:                                                                \
       /* external work RAM */                                                 \
+      capture_prefetch_before_write(address);                                 \
       address##type(ewram, (address & 0x3FFFF)) = eswap##type(value);         \
       break;                                                                  \
                                                                               \
     case 0x03:                                                                \
       /* internal work RAM */                                                 \
+      capture_prefetch_before_write(address);                                 \
       address##type(iwram, (address & 0x7FFF) + 0x8000) = eswap##type(value); \
       break;                                                                  \
                                                                               \
@@ -2032,6 +2115,7 @@ void function_cc write_gpio(u32 address, u32 value) {
       /* VRAM. A byte lands on both halves of a BG halfword and is ignored  \
          in OBJ memory, which starts at 0x14000 in the bitmap modes and at  \
          0x10000 otherwise. */                                               \
+      capture_prefetch_before_write(address);                                 \
       address &= 0x1FFFF;                                                     \
       if(type == 8 && address >=                                              \
          (((read_ioreg(REG_DISPCNT) & 0x07) >= 3) ? 0x14000u : 0x10000u))     \
@@ -2693,8 +2777,9 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
   // TODO: We do not cover the three-region case, seems no game uses that?
   // Lucky Luke does cross dest region due to some off-by-one error.
 
+  u32 orig_start = dmach->start_type;
   if((dmach->repeat_type == DMA_NO_REPEAT) ||
-   (dmach->start_type == DMA_START_IMMEDIATELY))
+   (orig_start == DMA_START_IMMEDIATELY))
   {
     u32 cntrl = read_dmareg(REG_DMA0CNT_H, dma_chan);
     write_dmareg(REG_DMA0CNT_H, dma_chan, cntrl & (~0x8000));
@@ -2705,7 +2790,12 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
   if (dmach->irq)
     ret |= flag_interrupt(IRQ_DMA0 << dma_chan);
 
-  // This is an approximation for the most common case (no region cross)
+  // Sound FIFO (DMA_START_SPECIAL) DMAs latch the last transferred word on
+  // the external bus for unmapped upper open-bus reads (>= 0x10000000),
+  // cleared on consumption and at every frame boundary (vcount == 228) so
+  // savestates and normal low-region open-bus reads remain deterministic.
+  if (orig_start == DMA_START_SPECIAL)
+    dma_bus_valid = 1;
   if (usedcycles)
     *usedcycles += dmach->length * (
        def_seq_cycles[src_ptr >> 24][tfsizes - 1] +
@@ -2808,6 +2898,9 @@ static u32 evict_gamepak_page(void)
 
 u8 *load_gamepak_page(u32 physical_index)
 {
+  if (gamepak_mini_materialized && gamepak_file_blocks != 0)
+    return &gamepak_buffers[0][32 * 1024 * (physical_index % gamepak_file_blocks)];
+
   u32 rom_blocks = gamepak_size >> 15;
   if (rom_blocks == 0)
     return &gamepak_buffers[0][0];
@@ -2936,6 +3029,8 @@ void init_memory(void)
   rumble_enable_tick = 0;
   rumble_ticks = 0;
   dma_bus_val = 0;
+  dma_bus_valid = 0;
+  pipe_valid = 0;
 
   flash_mode = FLASH_BASE_MODE;
 
@@ -2962,6 +3057,7 @@ void memory_term(void)
   }
 
   gamepak_mini_materialized = false;
+  gamepak_is_nes_mini = false;
 }
 
 bool memory_check_savestate(const u8 *src)
@@ -3058,6 +3154,9 @@ bool memory_read_savestate(const u8 *src)
     bson_read_int32(bakdoc, "rtc-bit-cnt", (u32*)&rtc_bit_count) &&
     bson_read_int32_array(bakdoc, "rtc-data-words", rtc_data_array, 2)))
     return false;
+
+  dma_bus_valid = 0;
+  pipe_valid = 0;
 
   /* rtc-base-time is optional for forward-compat with states written
    * before deterministic RTC; if absent, keep whatever load_gamepak
@@ -3231,6 +3330,7 @@ static s32 load_gamepak_raw(const char *name)
   if(gamepak_file_large)
   {
     gamepak_mini_materialized = false;
+  gamepak_is_nes_mini = false;
 
     /* filestream_get_size() returns int64_t and can yield a negative
      * value on error or a value above 4 GiB. Silently casting either to
@@ -3249,14 +3349,15 @@ static s32 load_gamepak_raw(const char *name)
     raw_size = (raw_size + 0x7FFF) & ~0x7FFF;
     gamepak_file_blocks = raw_size >> 15;
     gamepak_mirror_1m = (raw_size == 0x00100000);
-    gamepak_size = gamepak_mirror_1m ? 0x00400000 : raw_size;
+    gamepak_size = raw_size;
 
-    // 1MiB mirrored mini ROMs: the image is read once and its pages are
-    // lent to the read map four times over.
+    // 1MiB mirrored mini ROMs (Classic NES / Famicom Mini): keep gamepak_size
+    // at 1MiB so signature scans stay inside gamepak_buffers[0], while mapping
+    // the full 32MiB ROM window (leaving 0x0D000000+ unmapped for EEPROM).
     if (gamepak_mirror_1m && gamepak_buffer_count > 0 &&
         gamepak_buffer_blocksize >= raw_size)
     {
-      u32 map_blocks = gamepak_size >> 15;
+      u32 map_blocks = 0x02000000 >> 15;
       u32 phyn;
       u8 *rom = gamepak_buffers[0];
       u32 read_len = (u32)filestream_read(gamepak_file_large, rom, raw_size);
@@ -3268,7 +3369,10 @@ static s32 load_gamepak_raw(const char *name)
       for (phyn = 0; phyn < map_blocks; phyn++)
       {
         u8 *blkptr = &rom[32 * 1024 * (phyn % gamepak_file_blocks)];
-        map_rom_entry(read, phyn, blkptr);
+        memory_map_read[(0x8000000 / (32 * 1024)) + phyn] = blkptr;
+        memory_map_read[(0xA000000 / (32 * 1024)) + phyn] = blkptr;
+        if (phyn < 512)
+          memory_map_read[(0xC000000 / (32 * 1024)) + phyn] = blkptr;
       }
       update_gpio_romregs();
 
@@ -3542,6 +3646,11 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
    backup_type_eeprom_guessed = 0;
    eeprom_really_used = 0;
    serial_mode = force_serial;
+
+   gamepak_is_nes_mini = gamepak_mini_materialized ||
+                         (memcmp(game_code, "FFMJ", 4) == 0) ||
+                         (memcmp(game_code, "FTKJ", 4) == 0) ||
+                         (memcmp(game_code, "FTUJ", 4) == 0);
 
    load_game_config_over(game_code);
 

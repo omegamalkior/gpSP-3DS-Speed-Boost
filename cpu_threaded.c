@@ -2681,6 +2681,9 @@ static bool process_deferred_exits(void)
     if(!translation_target)
       return false;
 
+    if(translation_target == (u8*)(~0))
+      continue;
+
     generate_branch_patch_unconditional(branch_source, translation_target);
   }
   return true;
@@ -2727,6 +2730,10 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
       ramtag_type* trentry;                                                   \
       /* Allocate a tag if not a valid one, and initialize header */          \
       if (!VALID_TAG(*tagp)) {                                                \
+        if (ram_block_tag <= LAST_TAG_NUM + 2) {                              \
+          flush_translation_cache_ram();                                      \
+          return NULL;                                                        \
+        }                                                                     \
         allocate_tag_##type(tagp);                                            \
         trentry = get_ram_tag(*tagp);                                         \
         trentry->offset_arm = 0;                                              \
@@ -2744,8 +2751,10 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
         if (result && translate_depth == 1)                                   \
           result = process_deferred_exits();                                  \
         translate_depth--;                                                    \
-        if (!result && !translate_depth)                                      \
+        if (!result && !translate_depth) {                                    \
           deferred_exit_count = 0;                                            \
+          flush_dynarec_caches();                                             \
+        }                                                                     \
                                                                               \
         if (result)                                                           \
           return blkptr;                                                      \
@@ -2791,8 +2800,10 @@ u8 function_cc *block_lookup_translate_##type(u32 pc)                         \
         if (result && translate_depth == 1)                                   \
           result = process_deferred_exits();                                  \
         translate_depth--;                                                    \
-        if (!result && !translate_depth)                                      \
+        if (!result && !translate_depth) {                                    \
           deferred_exit_count = 0;                                            \
+          flush_dynarec_caches();                                             \
+        }                                                                     \
                                                                               \
         if (result)                                                           \
           return blkptr;                                                      \
@@ -3236,6 +3247,10 @@ bool translate_block_arm(u32 pc, bool ram_region)
     translation_cache_limit = &ram_translation_cache[
        RAM_TRANSLATION_CACHE_SIZE - TRANSLATION_CACHE_LIMIT_THRESHOLD
        - (0x10000 - ram_block_tag) / 2 * sizeof(ramtag_type)];
+    if (translation_ptr + generate_block_cold_size() >= translation_cache_limit) {
+      flush_translation_cache_ram();
+      return false;
+    }
   } else {
     translation_ptr = rom_translation_ptr;
     translation_cache_limit =
@@ -3387,6 +3402,10 @@ bool translate_block_thumb(u32 pc, bool ram_region)
     translation_cache_limit = &ram_translation_cache[
        RAM_TRANSLATION_CACHE_SIZE - TRANSLATION_CACHE_LIMIT_THRESHOLD
        - (0x10000 - ram_block_tag) / 2 * sizeof(ramtag_type)];
+    if (translation_ptr + generate_block_cold_size() >= translation_cache_limit) {
+      flush_translation_cache_ram();
+      return false;
+    }
   } else {
     translation_ptr = rom_translation_ptr;
     translation_cache_limit = &rom_translation_cache[

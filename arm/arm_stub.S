@@ -377,6 +377,7 @@ defsymbl(arm_indirect_branch_dual_thumb)
 
 defsymbl(execute_store_cpsr)
   save_flags()
+  collapse_flags(r2)                      @ sync live NZCV into REG_CPSR first
   ldr r1, [reg_base, #CPU_MODE]           @ r1 = cpu_mode
   lsr r1, r1, #4                          @ Load privilege bit
   ldr r1, [lr, r1, lsl #2]                @ Load mask
@@ -633,11 +634,23 @@ block_store_palette:
   add pc, lr, #4
 
 #define block_tag_check(tag_off, slow)                                       ;\
+  stmdb sp!, {r3}                                                            ;\
   add r2, r2, reg_base                                                       ;\
   add r2, r2, #(tag_off)                                                     ;\
-  ldr r2, [r2, #-4]                       /* tag of the last word          */;\
-  cmp r2, #0                                                                 ;\
-  bne slow                                                                   ;\
+82:                                                                          ;\
+  ldr r3, [r2, #-4]!                      /* check every stored word for SMC */;\
+  cmp r3, #0                                                                 ;\
+  bne 83f                                                                    ;\
+  sub r3, r2, reg_base                                                       ;\
+  sub r3, r3, #(tag_off)                                                     ;\
+  cmp r3, r1                                                                 ;\
+  bhi 82b                                                                    ;\
+  ldmia sp!, {r3}                                                            ;\
+  b 84f                                                                      ;\
+83:                                                                          ;\
+  ldmia sp!, {r3}                                                            ;\
+  b slow                                                                     ;\
+84:                                                                          ;\
 
 #define block_tag_none(tag_off, slow)
 
@@ -678,6 +691,8 @@ defsymbl(name)                                                               ;\
   call_c_function(arm_block_store_slow)   /* r0 = address past the words   */;\
 
 block_store_builder(arm_block_store, block_tag_check, #0)
+  tst r0, #1                              @ earlier word hit SMC + flushed RAM
+  bne 85f
   ldr r1, [reg_base, #REG_SAVE]           @ r1 = the last word, r0 = address
   mov r2, r0, lsr #24
   cmp r2, #15
@@ -686,6 +701,10 @@ block_store_builder(arm_block_store, block_tag_check, #0)
   ldr r2, [reg_base, r2, lsl #2]          @ the 32 bit store handler
   restore_flags()
   bx r2                                   @ it returns to the branch
+85:
+  ldr r0, [lr]                            @ load PC (next instruction)
+  str r0, [reg_base, #REG_PC]             @ write out PC
+  b resume_pc                             @ recompile after RAM cache flush
 .size arm_block_store, .-arm_block_store
 
 block_store_builder(arm_block_store_safe, block_tag_none, #1)
@@ -1136,11 +1155,11 @@ lookup_pc:
 ld_bios_##load_type:                      /* BIOS area, need to verify PC  */;\
   save_flags()                                                               ;\
   ldr r1, [lr]                            /* r1 = PC                       */;\
-  mov r2, r1, lsr #15                     /* r2 = High addr bits from PC   */;\
-  cmp r2, #0                                                                 ;\
+  orr r2, r1, r0                          /* both PC and addr must < 0x4000*/;\
+  movs r2, r2, lsr #14                                                       ;\
   bne 10f                                 /* Jump to slow handler          */;\
   ldr r2, [reg_base, #RDMAP_OFF]          /* r2 = read_mem[0]              */;\
-  exec_ld_op_##load_type(15)              /* Clear upper bits (15 LSB)     */;\
+  exec_ld_op_##load_type(14)              /* Clear upper bits (14 LSB)     */;\
   restore_flags()                                                            ;\
   add pc, lr, #4                                                             ;\
                                                                              ;\

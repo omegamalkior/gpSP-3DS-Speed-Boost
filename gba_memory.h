@@ -324,6 +324,7 @@ extern u8 ws_cyc_nseq[16][2];
 extern u32 gamepak_size;
 extern u32 gamepak_buffer_count;
 extern bool gamepak_mini_materialized;
+extern bool gamepak_is_nes_mini;
 extern bool gamepak_header_nonstandard;
 extern char gamepak_code[5];
 extern char gamepak_filename[512];

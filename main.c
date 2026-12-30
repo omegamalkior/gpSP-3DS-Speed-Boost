@@ -70,22 +70,33 @@ static unsigned update_timers(irq_type *irq_raised, unsigned completed_cycles)
       if(timer[i].irq)
          *irq_raised |= (IRQ_TIMER0 << i);
 
-      if((i != 3) && (timer[i + 1].status == TIMER_CASCADE))
       {
-         timer[i + 1].count--;
-         write_ioreg(REG_TMXD(i + 1), -timer[i+1].count);
+         u32 step = (timer[i].reload << timer[i].prescale);
+         u32 ticks = step ? (((u32)(-timer[i].count) / step) + 1) : 1;
+
+         if((i != 3) && (timer[i + 1].status == TIMER_CASCADE))
+         {
+            timer[i + 1].count -= (s32)ticks;
+            write_ioreg(REG_TMXD(i + 1), -timer[i+1].count);
+         }
+
+         if(i < 2)
+         {
+            u32 s_ticks = MIN(ticks, 16U);
+            u32 st;
+            for(st = 0; st < s_ticks; st++)
+            {
+               if(timer[i].direct_sound_channels & 0x01)
+                  ret += sound_timer(timer[i].frequency_step, 0);
+
+               if(timer[i].direct_sound_channels & 0x02)
+                  ret += sound_timer(timer[i].frequency_step, 1);
+            }
+         }
+
+         timer[i].count += (s32)(ticks * step);
+         write_ioreg(REG_TMXD(i), -(timer[i].count >> timer[i].prescale));
       }
-
-      if(i < 2)
-      {
-         if(timer[i].direct_sound_channels & 0x01)
-            ret += sound_timer(timer[i].frequency_step, 0);
-
-         if(timer[i].direct_sound_channels & 0x02)
-            ret += sound_timer(timer[i].frequency_step, 1);
-      }
-
-      timer[i].count += (timer[i].reload << timer[i].prescale);
    }
    return ret;
 }
@@ -128,6 +139,7 @@ void init_main(void)
 
 u32 function_cc update_gba(int remaining_cycles)
 {
+  extern u32 dma_bus_valid;
   u32 changed_pc = 0;
   u32 frame_complete = 0;
   irq_type irq_raised = IRQ_NONE;
@@ -242,6 +254,7 @@ u32 function_cc update_gba(int remaining_cycles)
           render_gbc_sound();
 
           // We completed a frame, tell the dynarec to exit to the main thread
+          dma_bus_valid = 0;
           frame_complete = 0x80000000;
           frame_counter++;
         }

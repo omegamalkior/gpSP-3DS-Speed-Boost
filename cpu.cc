@@ -19,6 +19,7 @@
 
 extern "C" {
   #include "common.h"
+  extern u32 pipe_valid, pipe_pc[2], pipe_op[2];
   #include "cpu_instrument.h"
 }
 
@@ -1614,7 +1615,20 @@ arm_loop:
        using_instruction(arm);
        check_pc_region();
        reg[REG_PC] &= ~0x03;
-       opcode = readaddress32(pc_address_block, (reg[REG_PC] & 0x7FFF));
+       if (pipe_valid) {
+          u32 cur_pc = reg[REG_PC];
+          if ((pipe_valid & 1) && pipe_pc[0] == cur_pc) {
+             opcode = pipe_op[0]; pipe_valid &= ~1u;
+          } else if ((pipe_valid & 2) && pipe_pc[1] == cur_pc) {
+             opcode = pipe_op[1]; pipe_valid &= ~2u;
+          } else {
+             if (cur_pc != pipe_pc[0] && cur_pc != pipe_pc[1] && cur_pc + 4 != pipe_pc[1])
+                pipe_valid = 0;
+             opcode = readaddress32(pc_address_block, (cur_pc & 0x7FFF));
+          }
+       } else {
+          opcode = readaddress32(pc_address_block, (reg[REG_PC] & 0x7FFF));
+       }
        condition = opcode >> 28;
 
        switch(condition)
@@ -3181,7 +3195,20 @@ thumb_loop:
        using_instruction(thumb);
        check_pc_region();
        reg[REG_PC] &= ~0x01;
-       opcode = readaddress16(pc_address_block, (reg[REG_PC] & 0x7FFF));
+       if (pipe_valid) {
+          u32 cur_pc = reg[REG_PC];
+          if ((pipe_valid & 1) && pipe_pc[0] == cur_pc) {
+             opcode = pipe_op[0]; pipe_valid &= ~1u;
+          } else if ((pipe_valid & 2) && pipe_pc[1] == cur_pc) {
+             opcode = pipe_op[1]; pipe_valid &= ~2u;
+          } else {
+             if (cur_pc != pipe_pc[0] && cur_pc != pipe_pc[1] && cur_pc + 2 != pipe_pc[1])
+                pipe_valid = 0;
+             opcode = readaddress16(pc_address_block, (cur_pc & 0x7FFF));
+          }
+       } else {
+          opcode = readaddress16(pc_address_block, (reg[REG_PC] & 0x7FFF));
+       }
 
        #ifdef TRACE_INSTRUCTIONS
        interp_trace_instruction(reg[REG_PC], 0);

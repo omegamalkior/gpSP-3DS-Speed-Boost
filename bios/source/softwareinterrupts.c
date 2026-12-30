@@ -227,6 +227,9 @@ bool CheckInterrupts(u32 waitFlags)
   The function forcefully sets IME=1. When using multiple interrupts at the same time,
   this function is having less overhead than repeatedly calling the Halt function
 -----------------------------------------------------------------*/
+#if 0
+/* Implemented in pure ARM in core.s to preserve r4 and callee-saved registers,
+   matching the real GBA BIOS. */
 void swi_IntrWait(bool discard, u32 waitFlags)
 {
 	if(discard)
@@ -253,6 +256,7 @@ void swi_VBlankIntrWait()
 {
 	swi_IntrWait(true,1);
 }
+#endif
 
 /*-----------------------------------------------------------------
 0x06 - Div

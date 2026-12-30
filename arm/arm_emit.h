@@ -1283,6 +1283,7 @@ u32 arm_block_store_slow(u32 address, u32 meta, u32 safe)
 {
   u32 i;
   u32 count = meta >> 24;
+  bool hit_smc = false;
   for(i = 0; i < 15; i++)
   {
     if((meta >> i) & 0x01)
@@ -1290,13 +1291,31 @@ u32 arm_block_store_slow(u32 address, u32 meta, u32 safe)
       count--;
       if(!safe && !count)
       {
+        if (hit_smc)
+        {
+          write_memory32(address, reg[i]);
+          flush_translation_cache_ram();
+          return address | 1;
+        }
         reg[REG_SAVE] = reg[i];
         break;
+      }
+      if ((address >> 24) == 0x03)
+      {
+        if (address32(iwram, address & 0x7FFC))
+          hit_smc = true;
+      }
+      else if ((address >> 24) == 0x02)
+      {
+        if (address32(ewram, (address & 0x3FFFC) + 0x40000))
+          hit_smc = true;
       }
       write_memory32(address, reg[i]);
       address += 4;
     }
   }
+  if (hit_smc)
+    flush_translation_cache_ram();
   return address;
 }
 
@@ -1468,6 +1487,7 @@ static void trace_instruction(u32 pc, u32 mode)
       ARM_ORR_REG_IMMSHIFT(0, reg_a2, reg_a2, ARMREG_LR, ARMSHIFT_ASR, 31);   \
     } else {                                                                  \
       ARM_USAT_ASR(0, reg_a2, 4, reg_a0, 24, ARMCOND_AL);                     \
+      ARM_ORR_REG_IMMSHIFT(0, reg_a2, reg_a2, reg_a0, ARMSHIFT_ASR, 31);      \
     }
 #else
   #define mem_calc_region(abits)                                              \
@@ -1656,12 +1676,24 @@ static void trace_instruction(u32 pc, u32 mode)
   generate_store_call_u32();                                                  \
   write32((pc + 4))                                                           \
 
-#define arm_block_memory_adjust_pc_store()                                    \
+#define arm_block_memory_adjust_pc_store_no()                                 \
 
-#define arm_block_memory_adjust_pc_load()                                     \
+#define arm_block_memory_adjust_pc_store_yes()                                \
+
+#define arm_block_memory_adjust_pc_load_no()                                  \
   if(reg_list & 0x8000)                                                       \
   {                                                                           \
     generate_indirect_branch_arm();                                           \
+  }                                                                           \
+
+#define arm_block_memory_adjust_pc_load_yes()                                 \
+  if(reg_list & 0x8000)                                                       \
+  {                                                                           \
+    if(condition == 0x0E)                                                     \
+    {                                                                         \
+      generate_cycle_update();                                                \
+    }                                                                         \
+    generate_function_far_call(armfn_spsr_restore);                           \
   }                                                                           \
 
 #define arm_block_memory_offset_down_a()                                      \
@@ -1772,7 +1804,7 @@ static void trace_instruction(u32 pc, u32 mode)
   }                                                                           \
   }                                                                           \
                                                                               \
-  arm_block_memory_adjust_pc_##access_type();                                 \
+  arm_block_memory_adjust_pc_##access_type##_##s_bit();                       \
 }                                                                             \
 
 #define arm_swap(type)                                                        \

@@ -74,8 +74,10 @@ swi_vector:
 	@ Load comment from SWI instruction, which indicates which SWI
 	@ to use.
 	ldrb r12, [lr,#-2]
-	adr r11, swi_branch_table
-	ldr r12, [r11,r12,lsl#2]
+	cmp r12, #0x2B
+	adrlo r11, swi_branch_table
+	ldrlo r12, [r11,r12,lsl#2]
+	adrhs r12, swi_Invalid
 	
 	@ get SPSR and enter system mode, interrupts on
 	MRS R11, SPSR
@@ -174,5 +176,42 @@ swi_Invalid:
 	@b swi_Invalid
 	
 	@ Do nothing for release builds
+	bx lr
+
+@---------------------------------------------------------------------------------
+@ Pure ARM IntrWait / VBlankIntrWait matching real GBA BIOS register preservation
+@ (preserves r4 and all other callee-saved registers across SWI 0x04 / 0x05)
+@---------------------------------------------------------------------------------
+.global swi_VBlankIntrWait
+.type swi_VBlankIntrWait STT_FUNC
+swi_VBlankIntrWait:
+	mov r0, #1
+	mov r1, #1
+
+.global swi_IntrWait
+.type swi_IntrWait STT_FUNC
+swi_IntrWait:
+	mov r12, #0x04000000
+	add r3, r12, #0x200
+	cmp r0, #0
+	beq 1f
+	mov r2, #0
+	strh r2, [r3, #8]
+	ldrh r2, [r12, #-8]
+	bic r2, r2, r1
+	strh r2, [r12, #-8]
+	mov r2, #1
+	strh r2, [r3, #8]
+1:
+	mov r2, #0
+	strb r2, [r12, #0x301]
+	strh r2, [r3, #8]
+	ldrh r2, [r12, #-8]
+	ands r0, r2, r1
+	bicne r2, r2, r0
+	strneh r2, [r12, #-8]
+	mov r2, #1
+	strh r2, [r3, #8]
+	beq 1b
 	bx lr
 @---------------------------------------------------------------------------------

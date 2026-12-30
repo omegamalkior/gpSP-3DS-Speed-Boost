@@ -1405,7 +1405,7 @@ bool retro_load_game(const struct retro_game_info* info)
    }
 
 #ifdef HAVE_DYNAREC
-   if (gamepak_mini_materialized && dynarec_enable)
+   if (gamepak_is_nes_mini && dynarec_enable)
    {
       dynarec_enable = 0;
       flush_dynarec_caches();
