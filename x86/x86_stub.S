@@ -431,11 +431,17 @@ ext_store_eeprom16:
 #define dup8()  mov %dl, %dh
 #define noop()
 
-# Writes to EWRAM and IWRAM must check for SMC
-#define smc_check_store_aligned(opsuf, addrexp)
-#define smc_check_store(opsuf, addrexp)                                      ;\
-  cmp##opsuf $0, addrexp                            /* Check SMC mirror */   ;\
-  jne smc_write
+# Test tags while the prefetched opcodes are still in RAM. A tagged
+# store uses the same write and pipeline logic as the interpreter.
+#define smc_check_store_aligned(suf, size, region, tag)
+#define smc_check_store(suf, size, region, tag)                              ;\
+  cmp##suf $0, tag                                                           ;\
+  je 8f                                                                      ;\
+  or $region, %eax                                                           ;\
+  SETUP_ARGS                                                                 ;\
+  CALL_FUNC(write_memory##size)                                              ;\
+  jmp smc_write                                                              ;\
+8:
 
 # Memory write routines
 
@@ -454,14 +460,14 @@ defsymbl(execute_##fname##_u##wsize)                                         ;\
                                                                              ;\
 ext_##fname##_iwram##wsize:                                                  ;\
   and $(0x7FFF & addrm), %eax                                /* Addr wrap */ ;\
+  smc_check_##fname(opsuf, wsize, 0x03000000, IWRAM_OFF(REG_BASE, FULLREG(ax)));\
   mov regfn(d), (IWRAM_OFF+0x8000)(REG_BASE, FULLREG(ax)) /* Actual write */ ;\
-  smc_check_##fname(opsuf, IWRAM_OFF(REG_BASE, FULLREG(ax)))                 ;\
   ret                                                                        ;\
                                                                              ;\
 ext_##fname##_ewram##wsize:                                                  ;\
   and $(0x3FFFF & addrm), %eax                               /* Addr wrap */ ;\
+  smc_check_##fname(opsuf, wsize, 0x02000000, (EWRAM_OFF+0x40000)(REG_BASE, FULLREG(ax)));\
   mov regfn(d), EWRAM_OFF(REG_BASE, FULLREG(ax))          /* Actual write */ ;\
-  smc_check_##fname(opsuf, (EWRAM_OFF+0x40000)(REG_BASE, FULLREG(ax)))       ;\
   ret                                                                        ;\
                                                                              ;\
 ext_##fname##_vram##wsize:                                                   ;\

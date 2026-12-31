@@ -1670,6 +1670,40 @@ u32 execute_store_cpsr_body()
 #define arm_block_memory_writeback_post_store(writeback_type)                 \
   arm_block_memory_writeback_##writeback_type()                               \
 
+/* A block store checks tags only on its last word. Before writeback or
+ * any inline stores, run an overlapping STM in the interpreter so earlier
+ * words cannot replace instructions that are in the ARM7 pipeline. ROM
+ * code needs no guard. The range comparison wraps at physical RAM mirrors. */
+static void x86_interpret_overlapping_stm(void)
+{
+  block_regions &= ~BLOCK_REGIONS_RAM;
+  flush_translation_cache_ram();
+}
+
+#define guard_block_load(type, step, words)
+#define guard_block_store(type, step, words)                                   \
+  if(((pc >> 24) == 2 || (pc >> 24) == 3) && (words))                          \
+  {                                                                            \
+    u32 first = (pc + (step)) & ~3u;                                           \
+    u32 last = (pc + 3 * (step) - 1) & ~3u;                                    \
+    u32 start = first - ((words) - 1) * 4;                                     \
+    u32 mask = (pc >> 24) == 2 ? 0x3fffc : 0x7ffc;                             \
+    u8 *different_region, *outside;                                            \
+    generate_mov(a1, a0);                                                      \
+    generate_xor_imm(a1, pc);                                                  \
+    generate_test_imm(a1, 0xff000000);                                         \
+    x86_emit_j_filler(x86_condition_code_nz, different_region);                \
+    generate_mov(a1, a0);                                                      \
+    generate_sub_imm(a1, start);                                               \
+    generate_and_imm(a1, mask);                                                \
+    generate_cmp_imm(a1, last - start);                                        \
+    x86_emit_j_filler(x86_condition_code_a, outside);                          \
+    generate_c_function_call(x86_interpret_overlapping_stm);                   \
+    generate_uncached_entry(type);                                             \
+    generate_branch_patch_conditional(outside, translation_ptr);               \
+    generate_branch_patch_conditional(different_region, translation_ptr);      \
+  }
+
 #define arm_block_memory(access_type, offset_type, writeback_type, s_bit)     \
 {                                                                             \
   arm_decode_block_trans();                                                   \
@@ -1680,6 +1714,7 @@ u32 execute_store_cpsr_body()
                                                                               \
   generate_load_reg(a0, rn);                                                  \
   arm_block_memory_offset_##offset_type();                                    \
+  guard_block_##access_type(arm, 4, word_bit_count(reg_list));                 \
   generate_and_imm(a0, ~0x03);                                                \
   generate_store_reg(a0, REG_SAVE3);                                          \
   arm_block_memory_writeback_pre_##access_type(writeback_type);               \
@@ -2063,6 +2098,7 @@ u32 execute_store_cpsr_body()
                                                                               \
   generate_load_reg(a0, base_reg);                                            \
   thumb_block_address_preadjust_##pre_op();                                   \
+  guard_block_##access_type(thumb, 2, word_bit_count(thumb_block_list_##post_op()));\
   thumb_block_address_postadjust_##post_op(base_reg);                         \
   generate_and_imm(a0, ~0x03);                                                \
   generate_store_reg(a0, REG_SAVE3);                                          \
