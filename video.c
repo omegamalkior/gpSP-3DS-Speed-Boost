@@ -2180,19 +2180,19 @@ SPECIALIZE void blend_pixels(const int fade, const int saturate,
   u32 x, u32 end, u16 *dst, const u32 *src,
   const u16 *pal, u32 blends, u32 blend_a, u32 blend_b)
 {
-  /* A tile often supplies a run of identical pairs. A pair includes
-   * both palette indices and both layers' target flags. */
+  /* Compare both indices and target flags. In a mixed group the same
+   * loop can handle repeated pairs and the leftover pixels at an edge. */
   for (; x + 4 <= end; x += 4) {
     const u32 a = src[x], b = src[x+1], c = src[x+2], d = src[x+3];
-    const u16 col = pair_color(fade, saturate, a, pal, blends, blend_a, blend_b);
-    dst[x] = col;
-    if (a == b && a == c && a == d)
-      dst[x+1] = dst[x+2] = dst[x+3] = col;
-    else {
-      dst[x+1] = pair_color(fade, saturate, b, pal, blends, blend_a, blend_b);
-      dst[x+2] = pair_color(fade, saturate, c, pal, blends, blend_a, blend_b);
-      dst[x+3] = pair_color(fade, saturate, d, pal, blends, blend_a, blend_b);
-    }
+    const u16 p = pair_color(fade, saturate, a, pal, blends, blend_a, blend_b);
+    dst[x] = p;
+    dst[x+1] = b == a ? p :
+      pair_color(fade, saturate, b, pal, blends, blend_a, blend_b);
+    const u16 q = c == a ? p :
+      pair_color(fade, saturate, c, pal, blends, blend_a, blend_b);
+    dst[x+2] = q;
+    dst[x+3] = d == c ? q :
+      pair_color(fade, saturate, d, pal, blends, blend_a, blend_b);
   }
   for (; x < end; x++)
     dst[x] = pair_color(fade, saturate, src[x], pal, blends, blend_a, blend_b);
