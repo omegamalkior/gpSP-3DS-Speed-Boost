@@ -1,4 +1,29 @@
 
+gpSP 3DS Speed Boost (Nintendo 3DS Fork)
+========================================
+
+This fork (`pr/all-combined`) builds a faster, higher-compatibility **gpSP** (Game Boy Advance) core for **RetroArch on Nintendo 3DS** on top of upstream [`libretro/gpsp`](https://github.com/libretro/gpsp).
+
+### Highlights (v2.4.1)
+- **Performance:** Layers 3DS-focused ARM32 dynarec, memory, timer, and GBA scanline renderer optimizations (`video.c`) on top of upstream `libretro/gpsp` (all 46 upstream commits through `e887ade` integrated) — cutting emulated CPU work by >10% over stock in `v2.1` plus another ~10% from `v2.3.1` to `v2.4.1` across matched Old/New 3DS benchmarks.
+- **Compatibility:** Fixes the 89-game built-in BIOS white-screen freeze, self-modifying RAM prefetch ordering, Classic NES/Famicom Mini mirroring, and compressed savestate/audio edge cases (`1,542/1,542` GBA library baseline verified in emulation).
+- **Optional 3DS Gyroscope:** Adds `3DS Gyroscope` and `Accurate GBA Gyro (1:1)` core options (both off by default) for games like *WarioWare: Twisted!*.
+- **Packaged Frontend Source:** Prebuilt 3DS `.cia` / `.3dsx` releases are linked against the patched RetroArch 3DS snapshot [`fe62ac0b`](https://github.com/omegamalkior/RetroArch-3DS-Icon-Fix-Merged-To-Official/tree/gpsp-3ds-v231-ra) (same Title ID `000400000BAC0200` and icon as the official core).
+
+### Quick Install
+Download the latest package from [Releases](https://github.com/omegamalkior/gpSP-3DS-Speed-Boost/releases):
+- **CIA:** Install `gpsp_libretro.cia` with FBI (replaces the official RetroArch 3DS gpSP core in place).
+- **3DSX:** Copy `gpsp_libretro.3dsx` and `gpsp_libretro.smdh` into `/3ds/` on your SD card.
+- **Gyro (optional):** Open *Quick Menu -> Core Options* to enable `3DS Gyroscope` (and `Accurate GBA Gyro (1:1)` if desired).
+
+### Building the 3DS Core Library
+With devkitPro / devkitARM installed:
+```sh
+make -f Makefile platform=ctr
+```
+
+---
+
 gpSP for libretro
 =================
 
