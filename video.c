@@ -525,14 +525,35 @@ SPECIALIZE void write_backdrop(
 #define BACKDROP(mode) \
   ((mode) == FULLCOLOR ? (u32)palette_ram_converted[0] : color_flags(5))
 
+/* Write a run of background colors without assuming word alignment.
+ * Windows may leave either end of the run on an odd pixel. */
+static void fill_color_run(u16 *dst, u32 start, u32 end, u16 color)
+{
+  for (; start + 8 <= end; start += 8) {
+    dst[start + 0] = color;
+    dst[start + 1] = color;
+    dst[start + 2] = color;
+    dst[start + 3] = color;
+    dst[start + 4] = color;
+    dst[start + 5] = color;
+    dst[start + 6] = color;
+    dst[start + 7] = color;
+  }
+  for (; start < end; start++)
+    dst[start] = color;
+}
+
 /* Fills a segment with the backdrop. */
 SPECIALIZE void fill_backdrop(
   const pixmode mode, u32 start, u32 end, void *scanline)
 {
   const u32 backdrop = BACKDROP(mode);
 
-  for (; start < end; start++)
-    write_backdrop(mode, scanline, start, backdrop);
+  if (PIX_IS32(mode)) {
+    for (; start < end; start++)
+      PIX32(scanline, start) = backdrop;
+  } else
+    fill_color_run((u16 *)scanline, start, end, (u16)backdrop);
 }
 
 /* Regular (non-affine) tiled backgrounds */
@@ -2043,31 +2064,41 @@ static void order_obj(u32 video_mode)
  * Things are drawn back to front, so lowest priority goes first. */
 static void order_layers(u32 layer_flags, u32 vcnt)
 {
+  /* Only the BG priorities and the presence of each OBJ priority can
+   * change this ordering. Recheck those inputs on every scanline, including
+   * after HBlank writes or a state load. Never cache pixels or OAM data. */
+  static u32 previous = ~0U;
+  const u32 bg = layer_flags & 0x0F;
+  u32 objects = 0;
+  u32 priorities, key, count = 0;
   s32 priority, lnum;
-  u32 layer_prio[4];
-  u32 count = 0;
 
-  layer_count = 0;
-  layer_mask = layer_flags & 0x0F;
-  if (!layer_flags)
+  if (layer_flags & 0x10) {
+    if (obj_resolve[vcnt] || obj_mosaic[vcnt])
+      objects = 0xF;
+    else
+      objects = (obj_priority_count[0][vcnt] != 0) |
+               ((obj_priority_count[1][vcnt] != 0) << 1) |
+               ((obj_priority_count[2][vcnt] != 0) << 2) |
+               ((obj_priority_count[3][vcnt] != 0) << 3);
+  }
+  priorities = (read_ioreg(REG_BG0CNT) & 3) |
+              ((read_ioreg(REG_BG1CNT) & 3) << 2) |
+              ((read_ioreg(REG_BG2CNT) & 3) << 4) |
+              ((read_ioreg(REG_BG3CNT) & 3) << 6);
+  key = (priorities << 8) | (objects << 4) | bg;
+  if (previous == key)
     return;
-
-  /* A priority that is never reached, for the layers that are disabled */
-  for (lnum = 0; lnum < 4; lnum++)
-    layer_prio[lnum] = ((layer_flags >> lnum) & 1) ?
-                       (u32)(read_ioreg(REG_BGxCNT(lnum)) & 0x03) : 4;
+  previous = key;
+  layer_mask = bg | (objects ? 0x10 : 0);
 
   for (priority = 3; priority >= 0; priority--) {
     for (lnum = 3; lnum >= 0; lnum--)
-      if (layer_prio[lnum] == (u32)priority)
+      if ((bg & (1U << lnum)) &&
+          ((priorities >> (2 * lnum)) & 3) == (u32)priority)
         layer_order[count++] = lnum;
-
-    if ((layer_flags & 0x10) &&
-        (obj_priority_count[priority][vcnt] || obj_resolve[vcnt] ||
-         obj_mosaic[vcnt])) {
+    if (objects & (1U << priority))
       layer_order[count++] = priority | 0x04;
-      layer_mask |= 0x10;
-    }
   }
   layer_count = count;
 }
@@ -2125,28 +2156,46 @@ SPECIALIZE u32 blend_colors(const int saturate,
   return color | (color >> 16);
 }
 
+SPECIALIZE u16 pair_color(const int fade, const int saturate, u32 pixpair,
+                           const u16 *pal, u32 blends, u32 blend_a, u32 blend_b)
+{
+  u32 color;
+  if ((pixpair & blends) == blends)
+  {
+    /* Aligned byte offsets let ARM fold each shift into AND. */
+    const u8 *pal8 = (const u8 *)palette_ram_converted;
+    u32 p1 = *(const u16 *)(pal8 + ((pixpair << 1) & 0x3FE));
+    u32 p2 = *(const u16 *)(pal8 + ((pixpair >> 15) & 0x3FE));
+    color = blend_colors(saturate, p1, p2, blend_a, blend_b);
+  }
+  else
+    color = fade ? pal[pixpair & 0x3FF] :
+                   palette_ram_converted[pixpair & 0x1FF];
+  return (u16)color;
+}
+
 /* Blends the pixels that have all the bits in "blends". The others go through
  * the palette. */
 SPECIALIZE void blend_pixels(const int fade, const int saturate,
   u32 x, u32 end, u16 *dst, const u32 *src,
   const u16 *pal, u32 blends, u32 blend_a, u32 blend_b)
 {
-  for (; x < end; x++) {
-    u32 pixpair = src[x];
-    u32 color;
-    if ((pixpair & blends) == blends)
-    {
-      /* Aligned byte offsets let ARM fold each shift into AND. */
-      const u8 *pal8 = (const u8 *)palette_ram_converted;
-      u32 p1 = *(const u16 *)(pal8 + ((pixpair << 1) & 0x3FE));
-      u32 p2 = *(const u16 *)(pal8 + ((pixpair >> 15) & 0x3FE));
-      color = blend_colors(saturate, p1, p2, blend_a, blend_b);
+  /* A tile often supplies a run of identical pairs. A pair includes
+   * both palette indices and both layers' target flags. */
+  for (; x + 4 <= end; x += 4) {
+    const u32 a = src[x], b = src[x+1], c = src[x+2], d = src[x+3];
+    const u16 col = pair_color(fade, saturate, a, pal, blends, blend_a, blend_b);
+    dst[x] = col;
+    if (a == b && a == c && a == d)
+      dst[x+1] = dst[x+2] = dst[x+3] = col;
+    else {
+      dst[x+1] = pair_color(fade, saturate, b, pal, blends, blend_a, blend_b);
+      dst[x+2] = pair_color(fade, saturate, c, pal, blends, blend_a, blend_b);
+      dst[x+3] = pair_color(fade, saturate, d, pal, blends, blend_a, blend_b);
     }
-    else
-      color = fade ? pal[pixpair & 0x3FF] :
-                     palette_ram_converted[pixpair & 0x1FF];
-    dst[x] = color;
   }
+  for (; x < end; x++)
+    dst[x] = pair_color(fade, saturate, src[x], pal, blends, blend_a, blend_b);
 }
 
 /* Applies blending to a bunch of color-indexed pixel pairs: always for objects
@@ -2237,8 +2286,7 @@ static void render_backdrop(
     pixcol = fade_color(pixcol, effect == COL_EFFECT_DARK, brightness);
   }
 
-  for (; start < end; start++)
-    scanline[start] = pixcol;
+  fill_color_run(scanline, start, end, (u16)pixcol);
 }
 
 /* The layers that alpha blending applies to. Only these (and semi-transparent
@@ -2314,6 +2362,23 @@ SPECIALIZE void render_bitmap_layers(
   const u32 blending = blending_layers(enable_flags);
   const bool has_trans_obj = obj_alpha_right[read_ioreg(REG_VCOUNT)] != 0;
   u32 lnum;
+
+  /* A direct-color bitmap covers the backdrop when this segment is
+   * inside its bounds. Do not clear pixels which will all be replaced.
+   * Indexed pixels, mosaic, clipping and extra layers use the normal path. */
+  if (bgmode == FULLCOLOR && (layer_mask & enable_flags & 0x1F) == 4 &&
+      (renderers == bitmap_FULLCOLOR_3 || renderers == bitmap_FULLCOLOR_5) &&
+      read_ioreg(REG_BG2PA) == 0x100 && !read_ioreg(REG_BG2PC) &&
+      !((read_ioreg(REG_BG2CNT) & 0x40) && (read_ioreg(REG_MOSAIC) & 0xF))) {
+    const u32 width = renderers == bitmap_FULLCOLOR_3 ? 240 : 160;
+    const u32 height = renderers == bitmap_FULLCOLOR_3 ? 160 : 128;
+    const u32 x = ((u32)affine_reference_x[0] + (start << 8)) >> 8;
+    if (((u32)affine_reference_y[0] >> 8) < height &&
+        x + (end - start) <= width) {
+      renderers[BLIT](start, end, scanline, FULL_PALETTE);
+      return;
+    }
+  }
 
   fill_backdrop(bgmode, start, end, scanline);
 

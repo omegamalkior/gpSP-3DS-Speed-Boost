@@ -552,6 +552,116 @@ static int check_fades(void)
   return 0;
 }
 
+/* Change priorities, objects, window edges and bitmap coverage between
+ * adjacent lines. Check every pixel, including both sides of each edge. */
+static int check_line_changes(void)
+{
+  static const u32 modes[] = { 0, 3, 4, 5 };
+  u16 line[GBA_SCREEN_WIDTH];
+  u32 m, i, y, x;
+  u32 saved_seed = seed;
+
+  for (m = 0; m < sizeof(modes) / sizeof(modes[0]); m++)
+  {
+    u32 mode = modes[m];
+    random_scene(mode, 0, 0, SCENE_ANY);
+    memset(io_registers, 0, sizeof(io_registers));
+    write_ioreg(REG_WIN0V, GBA_SCREEN_HEIGHT);
+    write_ioreg(REG_BG2PA, 0x100);
+    write_ioreg(REG_BG2PD, 0x100);
+    for (i = 0; i < 4; i++)
+      write_ioreg(REG_BGxCNT(i), (i + 16) << 8);
+    video_reload_counters();
+    for (y = 0; y < GBA_SCREEN_HEIGHT; y++)
+    {
+      u32 layers = mode ? 4 : ((y / 12) & 1 ? 6 : 15);
+      u32 obj = (y / 8) & 1;
+      write_ioreg(REG_DISPCNT, mode | (layers << 8) | (obj << 12) |
+                               ((y & 3) ? 0x2000 : 0));
+      write_ioreg(REG_WIN0H, ((y % 17) << 8) | (240 - y % 11));
+      write_ioreg(REG_WININ, 0x3F);
+      write_ioreg(REG_WINOUT, (y & 4) ? 0x10 : 0);
+      if (!mode)
+      {
+        write_ioreg(REG_BG1CNT, 0x1100 | ((y / 2) & 3));
+        write_ioreg(REG_BG2CNT, 0x1200 | ((y / 6) & 3));
+      }
+      else
+      {
+        s32 xref = ((s32)(y % 5) - 2) * 256;
+        affine_reference_x[0] = xref;
+        write_ioreg(REG_BG2X_L, xref & 0xFFFF);
+        write_ioreg(REG_BG2X_L + 1, ((u32)xref >> 16) & 0xFFF);
+      }
+      oam_ram[0] = eswap16(obj ? y : 0x200);
+      oam_ram[1] = eswap16(19 + (y & 3));
+      oam_ram[2] = eswap16(0x200 | (((y / 2) & 3) << 10));
+      reg[OAM_UPDATED] = 1;
+      write_ioreg(REG_VCOUNT, y);
+      update_scanline();
+      model_line(y, line);
+      for (x = 0; x < GBA_SCREEN_WIDTH; x++)
+        if (screen[y * GBA_SCREEN_PITCH + x] != line[x])
+        {
+          printf("FAIL line changes, mode %u at %u,%u\n", mode, x, y);
+          return 1;
+        }
+    }
+  }
+  seed = saved_seed;
+  printf("ok   line changes and window edges\n");
+  return 0;
+}
+
+/* Equal and unequal groups can straddle the edges of a blend window.
+ * Only the pixels inside should blend, including a final group of 1..3. */
+static int check_blend_runs(void)
+{
+  u16 line[GBA_SCREEN_WIDTH];
+  u32 x, y;
+
+  memset(io_registers, 0, sizeof(io_registers));
+  memset(vram, 0, sizeof(vram));
+  for (x = 0; x < 128; x++)
+    oam_ram[4 * x] = eswap16(0x200);
+  reg[OAM_UPDATED] = 1;
+  palette_ram_converted[0] = convert_palette(0x0201);
+  palette_ram_converted[1] = convert_palette(0x7C17);
+  palette_ram_converted[2] = convert_palette(0x03F8);
+  palette_ram_converted[3] = convert_palette(0x789D);
+  reg[PAL_UPDATED] = 1;
+  write_ioreg(REG_DISPCNT, 0x2600);
+  write_ioreg(REG_BG1CNT, 0x1001);
+  write_ioreg(REG_BG2CNT, 0x1105);
+  write_ioreg(REG_BLDCNT, 0x0442);
+  write_ioreg(REG_WIN0V, GBA_SCREEN_HEIGHT);
+  write_ioreg(REG_WININ, 0x26);
+  write_ioreg(REG_WINOUT, 0x06);
+  for (y = 0; y < 32; y++)
+  {
+    u32 row = 4 * (y & 7);
+    memset(&vram[row], 0x11, 4);
+    memset(&vram[0x4000 + row], 0x22, 4);
+    if (y & 4)
+      vram[row + 3] = 0x30;
+    if (y & 8)
+      vram[0x4000 + row + 2] = 0x32;
+    write_ioreg(REG_WIN0H, ((y & 3) << 8) | 239);
+    write_ioreg(REG_BLDALPHA, (y & 16) ? 0x1010 : 0x0808);
+    write_ioreg(REG_VCOUNT, y);
+    update_scanline();
+    model_line(y, line);
+    for (x = 0; x < GBA_SCREEN_WIDTH; x++)
+      if (screen[y * GBA_SCREEN_PITCH + x] != line[x])
+      {
+        printf("FAIL blend runs at %u,%u\n", x, y);
+        return 1;
+      }
+  }
+  printf("ok   blend runs and partial groups\n");
+  return 0;
+}
+
 int main(void)
 {
    static const struct { 
@@ -581,6 +691,8 @@ int main(void)
 
    gba_screen_pixels = screen;
   failed += check_fades();
+  failed += check_line_changes();
+  failed += check_blend_runs();
    for (i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
    {
       int fails = 0;
